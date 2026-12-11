@@ -1,3 +1,4 @@
+import { isBusinessNonEngineeringField } from "./businessDegree.js";
 import { degreeLevelFromTitle } from "./extractSubjects.js";
 import type { VocationalOccupation } from "./loadRubric.js";
 import { hasTopicWord } from "./matchSubjects.js";
@@ -91,16 +92,17 @@ export function findQualificationCodes(text: string | null | undefined): string[
 }
 
 export function isEngineeringTitle(title: string): boolean {
-  if (hasTopicWord(title, ENGINEERING_WORDS)) return true;
-  if (/\b[bm]\.\s?(?:e|eng|tech)\b\.?/i.test(title)) return true;
+  const cleaned = title.replace(/non[\s-]*engineering/gi, " ");
+  if (hasTopicWord(cleaned, ENGINEERING_WORDS)) return true;
+  if (/\b[bm]\.\s?(?:e|eng|tech)\b\.?/i.test(cleaned)) return true;
+  if (/\bb\.?\s?sc\.?\s?(?:\(\s*)?engg?\b/i.test(cleaned)) return true;
   // "Bachelor of Technology" (B.Tech) is an engineering degree; IT degrees are not.
-  return /\b(?:bachelor|master)'?s?\s+of\s+technology\b/i.test(title);
+  return /\b(?:bachelor|master)'?s?\s+of\s+technology\b/i.test(cleaned);
 }
 
 /**
- * Same engineering-title signal Step 4 prints ("title names engineering"):
- * the degree title, plus the field of study when the title does not already
- * contain it.
+ * Pre-tick / Gate 1 "title names engineering": the degree title itself must
+ * contain an engineering word. A Business / non-engineering field vetoes it.
  */
 export function titleNamesEngineering(
   title: string | null | undefined,
@@ -108,13 +110,11 @@ export function titleNamesEngineering(
 ): boolean {
   const t = (title ?? "").trim();
   const field = (fieldOfStudy ?? "").trim();
-  const combined =
-    field && !t.toLowerCase().includes(field.toLowerCase())
-      ? t
-        ? `${t} (${field})`
-        : field
-      : t;
-  return combined.length > 0 && isEngineeringTitle(combined);
+  if (!t) return false;
+  // Business / Computer Science / Physics / etc.: never pre-tick as engineering-titled.
+  if (/\bnon[\s-]*engineering\b/i.test(field)) return false;
+  if (isBusinessNonEngineeringField(field)) return false;
+  return isEngineeringTitle(t);
 }
 
 function isEngineeringTechnologyBachelor(title: string): boolean {

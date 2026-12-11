@@ -19,9 +19,18 @@ describe("engineering-titled checkbox", () => {
     assert.equal(titleNamesEngineering("DAE Electrical Technology"), true);
     assert.equal(titleNamesEngineering("Diploma of Associate Engineer"), true);
     assert.equal(titleNamesEngineering("Bachelor of Business Administration"), false);
+    assert.equal(titleNamesEngineering("B.Tech in Civil Engineering"), true);
+    assert.equal(titleNamesEngineering("B.Sc.Eng"), true);
+  });
+
+  it("does not pre-tick BBA with Business (non-engineering) field", () => {
     assert.equal(
-      titleNamesEngineering("Bachelor of Science", "Electrical Engineering"),
-      true,
+      titleNamesEngineering("Bachelor of Business Administration", "Business (non-engineering)"),
+      false,
+    );
+    assert.equal(
+      titleNamesEngineering("Bachelor of Engineering", "Business (non-engineering)"),
+      false,
     );
   });
 });

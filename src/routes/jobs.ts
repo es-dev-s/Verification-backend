@@ -10,6 +10,12 @@ import { documentMatchesDegreeLevel } from "../parse/documentScope.js";
 import { parseEducation, parseExperience } from "../workers/parse.js";
 import { ensureClientNameFromCv } from "../lib/clientName.js";
 import { LATERAL_FIELD, priorStudyDocumentIds } from "../assess/lateralEntry.js";
+import {
+  isHeuristicEducationResult,
+  shouldReuseEducationCache,
+  withEducationReadMeta,
+} from "../parse/educationCache.js";
+import { educationReadCacheKey } from "../assess/transcriptReadCache.js";
 
 const DEGREE_LEVELS = new Set<string>(Object.values(DegreeLevel));
 
@@ -41,6 +47,31 @@ function parseDegreeLevelParam(raw: string | undefined): DegreeLevelLabel | null
   const normalized = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (DEGREE_LEVELS.has(normalized)) return normalized as DegreeLevelLabel;
   return null;
+}
+
+async function copyCachedQualification(
+  caseId: string,
+  degreeLevel: DegreeLevelLabel,
+  result: object,
+): Promise<void> {
+  const qualification = (result as { qualification?: {
+    degreeTitle?: string | null;
+    institution?: string | null;
+    country?: string | null;
+    completionYear?: number | null;
+  } | null }).qualification;
+  if (!qualification) return;
+  const data = {
+    degreeTitle: qualification.degreeTitle ?? null,
+    institution: qualification.institution ?? null,
+    country: qualification.country ?? null,
+    ...(qualification.completionYear != null ? { completionYear: qualification.completionYear } : {}),
+  };
+  await prisma.qualification.upsert({
+    where: { caseId_degreeLevel: { caseId, degreeLevel } },
+    create: { caseId, degreeLevel, ...data },
+    update: data,
+  });
 }
 
 async function runEducationRead(
@@ -114,16 +145,15 @@ async function runEducationRead(
   }
 
   const levelTexts = ready.map((d) => d.text ?? "");
-  const hash = inputHashFor(
-    caseId,
-    "EDUCATION",
-    ready.map((d) => `${d.id}:${d.sha256}:${d.text?.length ?? 0}`).sort(),
+  // Same file bytes + parser version, for every case. Document ids are not part of the key.
+  const hash = educationReadCacheKey(
+    ready.map((d) => d.sha256),
     degreeLevel,
   );
   const jobId = buildJobId(caseId, "EDUCATION", hash, degreeLevel);
 
   const existing = await prisma.readJob.findUnique({ where: { id: jobId } });
-  if (existing && existing.status === "DONE" && !existing.stale) {
+  if (existing && shouldReuseEducationCache(existing)) {
     console.log(
       `[read] EDUCATION/${degreeLevel} case=${caseId} job=${jobId} CACHE HIT`,
     );
@@ -135,8 +165,65 @@ async function runEducationRead(
       // Award level / field of study (Upload & details) also for reads cached
       // before these fields existed.
       result: existing.resultJson
-        ? await attachAwardDetails(caseId, degreeLevel, existing.resultJson as object, levelTexts)
+        ? withEducationReadMeta(
+            await attachAwardDetails(caseId, degreeLevel, existing.resultJson as object, levelTexts),
+          )
         : existing.resultJson,
+    };
+  }
+  if (
+    existing?.status === "DONE" &&
+    isHeuristicEducationResult(existing.resultJson as { fallback?: boolean; flags?: string[] })
+  ) {
+    console.log(
+      `[read] EDUCATION/${degreeLevel} case=${caseId} job=${jobId} skip heuristic cache — retrying Groq`,
+    );
+  }
+
+  const shared = await prisma.readJob.findFirst({
+    where: {
+      section: "EDUCATION",
+      degreeLevel,
+      inputHash: hash,
+      status: "DONE",
+      stale: false,
+      NOT: { caseId },
+    },
+    orderBy: { updatedAt: "desc" },
+  });
+  if (shared && shouldReuseEducationCache(shared) && shared.resultJson) {
+    console.log(
+      `[read] EDUCATION/${degreeLevel} case=${caseId} job=${jobId} file-cache hit from case=${shared.caseId}`,
+    );
+    const resultJson = JSON.parse(JSON.stringify(shared.resultJson)) as object;
+    await prisma.readJob.upsert({
+      where: { id: jobId },
+      create: {
+        id: jobId,
+        caseId,
+        section: "EDUCATION",
+        degreeLevel,
+        inputHash: hash,
+        status: "DONE",
+        stale: false,
+        resultJson,
+      },
+      update: {
+        status: "DONE",
+        degreeLevel,
+        inputHash: hash,
+        stale: false,
+        error: null,
+        resultJson,
+      },
+    });
+    await copyCachedQualification(caseId, degreeLevel, resultJson);
+    return {
+      jobId,
+      status: "DONE" as const,
+      cached: true,
+      degreeLevel,
+      result: withEducationReadMeta(await attachAwardDetails(caseId, degreeLevel, resultJson, levelTexts)),
     };
   }
 
@@ -168,13 +255,15 @@ async function runEducationRead(
     const parsed = await parseEducation(caseId, degreeLevel);
     const result = await attachAwardDetails(caseId, degreeLevel, parsed, levelTexts);
     const resultJson = JSON.parse(JSON.stringify(result)) as object;
+    // Heuristic fallbacks are saved but marked stale so the next Read retries Groq.
+    const heuristic = isHeuristicEducationResult(result);
 
     await prisma.readJob.update({
       where: { id: jobId },
       data: {
         status: "DONE",
         resultJson,
-        stale: false,
+        stale: heuristic,
         error: null,
       },
     });

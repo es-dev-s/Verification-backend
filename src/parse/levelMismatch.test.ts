@@ -66,6 +66,10 @@ describe("award level of a title", () => {
     assert.equal(awardLevelFromTitle("Master of Science in Data Science"), "master");
     assert.equal(awardLevelFromTitle("Graduate Diploma of Engineering"), null);
     assert.equal(awardLevelFromTitle("Civil Engineering"), null);
+    assert.equal(awardLevelFromTitle("Diploma of Associate Engineer"), "diploma");
+    assert.equal(awardLevelFromTitle("DAE Electrical Technology"), "diploma");
+    assert.equal(awardLevelFromTitle("Detailed Marks Certificate"), null);
+    assert.equal(awardLevelFromTitle("ME Electrical"), "master");
   });
 
   it("shortens the award name for the note", () => {

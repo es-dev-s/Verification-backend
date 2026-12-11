@@ -14,7 +14,8 @@ import type {
   RiskLevel,
   RiskScoringBreakdown,
 } from "./schemas.js";
-import type { VocationalAssessmentDetail } from "../assess/schemas.js";
+import type { SubjectMatch, VocationalAssessmentDetail } from "../assess/schemas.js";
+import { academicRubricFor, riskComponentSplits } from "./componentSplit.js";
 
 /**
  * Step 5 risk: overall academic alignment score.
@@ -38,6 +39,51 @@ import type { VocationalAssessmentDetail } from "../assess/schemas.js";
 /** Historical component score: similarity-weighted when available, else the plain positive %. */
 export function historicalScorePct(h: HistoricalStats): number {
   return h.scorePct ?? h.positivePct;
+}
+
+/**
+ * Occupation own-subject-match % using the same weighted alignment Risk uses
+ * (30% fundamental + 50% core + 20% historical, with Major/Supporting splits).
+ * Display only — does not replace academic confidenceScore used for ranking.
+ */
+export function ownSubjectMatchPctForOccupation(input: {
+  anzscoCode: string;
+  title?: string | null;
+  foundationalPct: number;
+  foundationalMatched?: number;
+  corePct: number;
+  coreMatched?: number;
+  matches?: ReadonlyArray<Pick<SubjectMatch, "rubricSubject" | "tier" | "method">>;
+  historical: HistoricalStats;
+  assessmentFlow?: "academic" | "vocational_units";
+  config?: RiskScoringConfig;
+}): number {
+  const flow = input.assessmentFlow ?? "academic";
+  const vocational = flow === "vocational_units";
+  const splits = vocational
+    ? null
+    : riskComponentSplits({
+        rubric: academicRubricFor(input.anzscoCode, input.title),
+        matches: input.matches ?? [],
+        fundamental: {
+          pct: input.foundationalPct,
+          matched: input.foundationalMatched ?? 0,
+        },
+        core: { pct: input.corePct, matched: input.coreMatched ?? 0 },
+      });
+  const fundamentalPct = vocational
+    ? input.foundationalPct
+    : (splits?.fundamental.pct ?? input.foundationalPct);
+  const corePct = splits?.core.pct ?? input.corePct;
+  return computeAlignmentScore(
+    {
+      fundamentalPct,
+      corePct,
+      historical: input.historical,
+      assessmentFlow: flow,
+    },
+    input.config,
+  ).overallPct;
 }
 
 /** Approved weights (from the governance config). */

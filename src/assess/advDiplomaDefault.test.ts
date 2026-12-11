@@ -66,7 +66,7 @@ describe("Advanced Diploma: default duration when none is found", () => {
     const g = gate({ ...advDip, countedYearsOverride: 0.5 }, engRows("advanced_diploma"));
     assert.equal(g.result, "not_eligible");
     assert.equal(g.rule, 1);
-    assert.equal(g.qualifications[0]!.durationSource, "counted");
+    assert.equal(g.qualifications[0]!.durationSource, "manual");
     assert.deepEqual(openTracks(g), []);
   });
 
@@ -74,7 +74,7 @@ describe("Advanced Diploma: default duration when none is found", () => {
     const g = gate({ ...advDip, countedYearsOverride: 2 }, engRows("advanced_diploma"));
     assert.equal(g.rule, 5);
     assert.equal(g.qualifications[0]!.durationYears, 2);
-    assert.equal(g.qualifications[0]!.durationSource, "counted");
+    assert.equal(g.qualifications[0]!.durationSource, "manual");
   });
 
   it("Associate Degree with no duration → still manual review", () => {

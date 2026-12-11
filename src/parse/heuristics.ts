@@ -172,17 +172,20 @@ function cleanProgramField(raw: string | null | undefined): string | null {
 }
 
 /**
- * Explicit "Qualification:" / "Award:" / "Course:" / "Program:" lines
- * (common on VET/RTO/TAFE records of results).
+ * Explicit award lines (VET/RTO + Sri Lankan / university transcripts).
+ * Includes Degree / Programme — "Program:" alone does not match "Programme:".
  */
 function extractLabeledQualification(text: string): string | null {
   const awardGranted = extractAwardGranted(text);
   if (awardGranted) return awardGranted;
 
   const m = text.match(
-    /(?:^|\n)\s*(?:Qualification|Award|Course|Program)\s*:\s*([^\n\r]+)/i,
+    /(?:^|\n)\s*(?:Name\s+of\s+(?:the\s+)?Degree|Degrees?\s+Awarded|Award\s+Name|Qualification|Award|Course|Progra(?:mme|m)|Degree)\s*:\s*([^\n\r]+)/i,
   );
-  if (m?.[1]) return sanitizeDegreeTitle(cleanProgramField(m[1]));
+  if (m?.[1]) {
+    const cand = sanitizeDegreeTitle(cleanProgramField(m[1]));
+    if (cand && AWARD_WORD.test(cand)) return cand;
+  }
 
   // "PROGRAMME ATTENDED: National Diploma in ..." (OCR may glue it after a date).
   const attended = text.match(/\bProgra(?:mme|m)\s+Attended\s*:\s*([^\n\r]+)/i);
@@ -335,17 +338,50 @@ function extractDiplomaTitle(text: string): string | null {
   const patterns: RegExp[] = [
     /\b((?:Advanced\s+)?Diploma\s+of\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,80})/i,
     /\b((?:Adv\.?\s*)?Diploma\s+in\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,80})/i,
+    // DAE / Diploma of Associate Engineer (Pakistan PBTE).
+    /\b(Diploma\s+of\s+Associate\s+Engineer)\b/i,
+    /\b(DAE\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
     // One line only: "National Diploma in ...", "National Certificate in ...".
     /\b((?:Higher\s+)?National\s+(?:Diploma|Certificate)\s+(?:of|in)\s+[A-Za-z][A-Za-z0-9 \t&\-(),./]{2,80})/i,
-    /\b(Certificate\s+(?:IV|III|II|I|[1-4])?\s*(?:of|in)\s+[A-Za-z][A-Za-z0-9 \t&\-(),./]{2,80})/i,
+    // Award Certificate only (not "Detailed Marks Certificate").
+    /\b(Certificate\s+(?:IV|III|II|I|[1-4])\s*(?:of|in)\s+[A-Za-z][A-Za-z0-9 \t&\-(),./]{2,80})/i,
+    /\b(Certificate\s+(?:of|in)\s+[A-Za-z][A-Za-z0-9 \t&\-(),./]{2,80})/i,
   ];
   let best: string | null = null;
   for (const re of patterns) {
     const m = space.match(re) ?? text.match(re);
     if (!m?.[1]) continue;
     let cand = clean(m[1]);
-    if (!cand || cand.length < 8 || cand.length > 120) continue;
+    if (!cand || cand.length < 3 || cand.length > 120) continue;
     cand = sanitizeDegreeTitle(cand) ?? cand;
+    if (!best || cand.length > best.length) best = cand;
+  }
+  return best;
+}
+
+/** Master / ME / MSc / MBA titles from a transcript or certificate header. */
+function extractMasterTitle(text: string): string | null {
+  const space = educationSearchText(text);
+  const patterns: RegExp[] = [
+    /\b(Master(?:'?s)?\s+of\s+(?:Engineering|Science|Technology|Arts|Business\s+Administration)(?:\s*\([^)]{1,60}\))?(?:\s+in\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})?)/i,
+    /\b(Master(?:'?s)?\s+(?:degree\s+)?in\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,70})/i,
+    /\b(M\.?\s*Eng\.?\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(M\.?\s*E\.?\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(MEng\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(ME\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(M\.?\s*Sc\.?\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(MSc\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(M\.?\s*Tech\.?\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})/i,
+    /\b(MBA(?:\s+(?:in\s+)?[A-Za-z][A-Za-z0-9\s&\-(),./]{2,60})?)/i,
+  ];
+  let best: string | null = null;
+  for (const re of patterns) {
+    const m = space.match(re) ?? text.match(re);
+    if (!m?.[1]) continue;
+    let cand = clean(m[1]);
+    if (!cand || cand.length < 2 || cand.length > 120) continue;
+    cand = sanitizeDegreeTitle(cand) ?? cand;
+    if (!cand || cand.length < 3) continue;
     if (!best || cand.length > best.length) best = cand;
   }
   return best;
@@ -354,6 +390,8 @@ function extractDiplomaTitle(text: string): string | null {
 function extractDegreeTitle(text: string): string | null {
   const space = educationSearchText(text);
   const patterns: RegExp[] = [
+    // Sri Lankan / Moratuwa wording: "Bachelor of the Science of Engineering …"
+    /\b((?:Honours\s+Degree\s+of\s+)?Bachelor(?:'?s|`s)?\s+of\s+the\s+Science\s+of\s+Engineering(?:\s*\([^)]{0,80}\))?(?:\s+\((?:Honours|Hons\.?)\))?(?:\s+in\s+[A-Za-z][A-Za-z0-9\s&\-(),./]{2,80})?)/i,
     new RegExp(
       `\\b(Bachelor(?:'?s|\`s)?\\s+of\\s+(?:Science|Engineering|Arts|Technology|Commerce|Business)${FIELD_TAIL})`,
       "i",
@@ -449,7 +487,56 @@ function extractInstitution(text: string): string | null {
       return cand.replace(/,\s*(India|Pakistan|Turkey|Kenya|Egypt|Australia)\b.*$/i, "").trim();
     }
   }
-  return extractLetterheadInstitution(text);
+  return extractLetterheadInstitution(text) ?? extractIssuerHeaderLine(text);
+}
+
+/** Header / seal lines that carry a keyword but are not an issuer name. */
+const ISSUER_LINE_JUNK =
+  /\b(?:detailed\s+marks|marks\s+certificate|controller|secretary|chairman|registrar|roll\s*no|reg(?:istration)?\.?\s*no|father|name\s*:|signature|verified|tel(?:ephone)?|fax|e-?mail|www)\b/i;
+
+const NAME_WORD = "[A-Za-z][A-Za-z.&'`\\-]*";
+const ISSUER_KEYWORDS: RegExp[] = [
+  new RegExp(`((?:${NAME_WORD}\\s+){0,4}Board\\s+of\\s+Technical\\s+(?:and\\s+Vocational\\s+)?Education(?:\\s*,\\s*[A-Z][A-Za-z]+)?)`, "i"),
+  new RegExp(`((?:${NAME_WORD}\\s+){0,5}University(?:\\s+of\\s+${NAME_WORD}(?:\\s+(?:and\\s+)?${NAME_WORD}){0,4})?(?:\\s*,\\s*[A-Z][A-Za-z]+)?)`, "i"),
+  new RegExp(`((?:${NAME_WORD}\\s+){0,5}Institute(?:\\s+of\\s+${NAME_WORD}(?:\\s+(?:and\\s+)?${NAME_WORD}){0,4})?(?:\\s*,\\s*[A-Z][A-Za-z]+)?)`, "i"),
+  new RegExp(`((?:${NAME_WORD}\\s+){0,5}College(?:\\s+of\\s+${NAME_WORD}(?:\\s+(?:and\\s+)?${NAME_WORD}){0,4})?(?:\\s*,\\s*[A-Z][A-Za-z]+)?)`, "i"),
+  new RegExp(`((?:${NAME_WORD}\\s+){1,5}Board(?:\\s+of\\s+${NAME_WORD}(?:\\s+(?:and\\s+)?${NAME_WORD}){0,4})?(?:\\s*,\\s*[A-Z][A-Za-z]+)?)`, "i"),
+];
+
+/**
+ * Last resort before giving up: the issuer printed on a header, letterhead or
+ * seal line, e.g. "PUNJAB BOARD OF TECHNICAL EDUCATION, LAHORE" on a DAE
+ * Detailed Marks Certificate. Keywords are tried in order: Board of Technical
+ * Education, University, Institute, College, Board. Null when none is printed.
+ */
+export function extractIssuerHeaderLine(text: string): string | null {
+  const all = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^---\s*page\b/i.test(l));
+  const seal = all.flatMap((l, i) => (/\bseal\b/i.test(l) ? [all[i - 1], l, all[i + 1]] : []));
+  const lines = [...all.slice(0, 15), ...seal, ...(all.length > 15 ? all.slice(-12) : [])].filter(
+    (l): l is string => Boolean(l) && !ISSUER_LINE_JUNK.test(l!),
+  );
+  for (const re of ISSUER_KEYWORDS) {
+    for (const line of lines) {
+      const m = line.match(re);
+      if (!m?.[1]) continue;
+      const cand = cleanInstitutionCandidate(m[1].replace(/\s*,\s*$/, ""));
+      if (cand) return titleCaseIfShouting(cand);
+    }
+  }
+  return null;
+}
+
+/** "PUNJAB BOARD OF TECHNICAL EDUCATION, LAHORE" → "Punjab Board of Technical Education, Lahore". */
+function titleCaseIfShouting(value: string): string {
+  if (/[a-z]/.test(value)) return value;
+  return value
+    .toLowerCase()
+    .split(/(\s+)/)
+    .map((w, i) => (i > 0 && /^(?:of|and|for|the|in|at)$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join("");
 }
 
 /** Letterhead lines that name a ministry, office, or address, not the issuer. */
@@ -459,31 +546,56 @@ const LETTERHEAD_JUNK =
 const INSTITUTION_LEAD_STOP = /^(?:the|a|an|of|and|at|in|from|this|that|seal|name|is|was)$/i;
 
 /**
- * Any-case issuer in the first lines ("HARARE POLYTECHNIC", "Sample college of
- * technology"). Runs last, so known and Title Case matches keep priority.
+ * Issuer from letterhead (first lines) or footer / seal block (last lines).
+ * Returns null when none is printed — never invent a name.
  */
 function extractLetterheadInstitution(text: string): string | null {
-  const lines = text
+  const all = text
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l && !/^---\s*page\b/i.test(l))
-    .slice(0, 12);
+    .filter((l) => l && !/^---\s*page\b/i.test(l));
+  const head = all.slice(0, 12);
+  const tail = all.length > 12 ? all.slice(-12) : [];
+  const lines = [...head, ...tail];
   const re =
     /((?:[A-Za-z][A-Za-z.&'`\-]+\s+){0,5}(?:University|College|Polytechnic|Institute)(?:\s+(?:of|for)\s+[A-Za-z][A-Za-z.&'`\-]+(?:\s+(?:and\s+)?[A-Za-z][A-Za-z.&'`\-]+){0,4})?)\b/i;
+  // Near a seal / "under the seal" line, prefer the university named on that or an adjacent line.
+  for (let i = 0; i < all.length; i++) {
+    const line = all[i]!;
+    if (!/\bseal\b/i.test(line)) continue;
+    for (const nearby of [all[i - 1], line, all[i + 1]]) {
+      if (!nearby) continue;
+      if (
+        LETTERHEAD_JUNK.test(nearby) &&
+        !/\buniversity|college|institute|polytechnic\b/i.test(nearby)
+      ) {
+        continue;
+      }
+      const m = nearby.match(re);
+      if (!m?.[1]) continue;
+      const cand = cleanInstitutionCandidate(m[1]);
+      if (cand) return cand;
+    }
+  }
   for (const line of lines) {
     if (LETTERHEAD_JUNK.test(line)) continue;
     const m = line.match(re);
     if (!m?.[1]) continue;
-    const words = m[1].split(/\s+/);
-    while (words.length > 1 && INSTITUTION_LEAD_STOP.test(words[0]!)) words.shift();
-    const cand = clean(words.join(" "));
-    if (!cand || cand.length < 5 || cand.length > 100) continue;
-    if (!/\s/.test(cand)) continue; // a bare "College" is not a name
-    if (JUNK_INSTITUTION.test(cand)) continue;
-    if (/high\s+school|secondary|livestock|research\s+institute/i.test(cand)) continue;
-    return cand;
+    const cand = cleanInstitutionCandidate(m[1]);
+    if (cand) return cand;
   }
   return null;
+}
+
+function cleanInstitutionCandidate(raw: string): string | null {
+  const words = raw.split(/\s+/);
+  while (words.length > 1 && INSTITUTION_LEAD_STOP.test(words[0]!)) words.shift();
+  const cand = clean(words.join(" "));
+  if (!cand || cand.length < 5 || cand.length > 100) return null;
+  if (!/\s/.test(cand)) return null; // a bare "College" is not a name
+  if (JUNK_INSTITUTION.test(cand)) return null;
+  if (/high\s+school|secondary|livestock|research\s+institute/i.test(cand)) return null;
+  return cand;
 }
 
 function isFalseCountryHit(text: string, matchIndex: number, matched: string): boolean {
@@ -497,34 +609,191 @@ function isFalseCountryHit(text: string, matchIndex: number, matched: string): b
   return false;
 }
 
-function extractCountry(text: string): string | null {
-  const space = educationSearchText(text);
+/**
+ * City / state / province hints → country. A hint with one country names it;
+ * a hint shared across countries (Punjab, Hyderabad, Lalitpur) only narrows
+ * the choice and never decides on its own.
+ */
+const PLACE_HINTS: Array<{ re: RegExp; countries: string[] }> = [
+  {
+    re: /\b(?:Lahore|Islamabad|Karachi|Rawalpindi|Faisalabad|Peshawar|Multan|Gujranwala|Gujrat|Sialkot|Quetta|Bahawalpur|Sargodha|Sahiwal|Sukkur|Jamshoro|Nawabshah|Taxila|Abbottabad|Mardan|Sindh|Khyber\s+Pakhtunkhwa|KPK|Balochistan|Baluchistan)\b/i,
+    countries: ["Pakistan"],
+  },
+  {
+    re: /\b(?:Jalandhar|Jullundur|Ludhiana|Amritsar|Patiala|Phagwara|Mohali|Chandigarh|Bathinda|Noida|Gurugram|Gurgaon|Lucknow|Kanpur|Bhopal|Indore|Nagpur|Coimbatore|Madurai|Kochi|Cochin|Thiruvananthapuram|Trivandrum|Visakhapatnam|Vellore|Mangalore|Mangaluru|Mysore|Mysuru|Surat|Vadodara|Dehradun|Roorkee|Varanasi|Prayagraj|Patna|Bhubaneswar|Ranchi|Guwahati|Kharagpur|Warangal|Tiruchirappalli|Manipal|Maharashtra|Karnataka|Tamil\s+Nadu|Kerala|Uttar\s+Pradesh|Gujarat|Rajasthan|Haryana|Telangana|Andhra\s+Pradesh|West\s+Bengal|Madhya\s+Pradesh|Bihar|Odisha|Orissa|Himachal\s+Pradesh|Uttarakhand|Jharkhand|Chhattisgarh)\b/i,
+    countries: ["India"],
+  },
+  { re: /\bPunjab\b/i, countries: ["India", "Pakistan"] },
+  { re: /\bHyderabad\b/i, countries: ["India", "Pakistan"] },
+  {
+    re: /\b(?:Colombo|Kandy|Galle|Moratuwa|Peradeniya|Jaffna|Negombo|Kurunegala|Matara|Anuradhapura|Ratmalana|Malabe|Sri\s+Jayawardenepura)\b/i,
+    countries: ["Sri Lanka"],
+  },
+  {
+    re: /\b(?:Dhaka|Chittagong|Chattogram|Rajshahi|Khulna|Sylhet|Gazipur)\b/i,
+    countries: ["Bangladesh"],
+  },
+  {
+    re: /\b(?:Kathmandu|Pokhara|Bhaktapur|Biratnagar|Dharan|Butwal|Birgunj|Janakpur)\b/i,
+    countries: ["Nepal"],
+  },
+  { re: /\bLalitpur\b/i, countries: ["Nepal", "India"] },
+];
 
-  const trySpace = (chunk: string): string | null => {
-    const re = new RegExp(COUNTRY_RE.source, "gi");
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(chunk))) {
-      if (isFalseCountryHit(chunk, m.index, m[1]!)) continue;
-      // Prefer full names over UK/USA short codes when both exist
-      if (/^(UK|USA|UAE)$/i.test(m[1]!) && /India|Pakistan|Turkey|Kenya|Egypt|Australia/i.test(chunk)) {
-        continue;
-      }
-      return normalizeCountry(m[1]!);
+/** Single-country city hints (unchanged list for the remaining countries). */
+const CITY_TO_COUNTRY: Array<{ re: RegExp; country: string }> = [
+  {
+    re: /\b(?:Nairobi|Mombasa|Kisumu|Nakuru|Eldoret)\b/i,
+    country: "Kenya",
+  },
+  {
+    re: /\b(?:Cairo|Alexandria|Giza)\b/i,
+    country: "Egypt",
+  },
+  {
+    re: /\b(?:Istanbul|Ankara|Izmir|Bursa|Antalya)\b/i,
+    country: "Turkey",
+  },
+  {
+    re: /\b(?:Mumbai|Delhi|New\s+Delhi|Bangalore|Bengaluru|Chennai|Kolkata|Pune|Ahmedabad|Jaipur)\b/i,
+    country: "India",
+  },
+  {
+    re: /\b(?:Harare|Bulawayo|Mutare)\b/i,
+    country: "Zimbabwe",
+  },
+  {
+    re: /\b(?:Lusaka|Ndola|Kitwe)\b/i,
+    country: "Zambia",
+  },
+  {
+    re: /\b(?:Lagos|Abuja|Ibadan|Port\s+Harcourt)\b/i,
+    country: "Nigeria",
+  },
+  {
+    re: /\b(?:Accra|Kumasi)\b/i,
+    country: "Ghana",
+  },
+  {
+    re: /\b(?:Manila|Quezon\s+City|Cebu\s+City|Davao)\b/i,
+    country: "Philippines",
+  },
+  {
+    re: /\b(?:Kuala\s+Lumpur|Johor\s+Bahru|Penang|George\s+Town)\b/i,
+    country: "Malaysia",
+  },
+  {
+    re: /\b(?:Jakarta|Surabaya|Bandung|Medan)\b/i,
+    country: "Indonesia",
+  },
+  {
+    re: /\b(?:Bangkok|Chiang\s+Mai)\b/i,
+    country: "Thailand",
+  },
+  {
+    re: /\b(?:Hanoi|Ho\s+Chi\s+Minh|Saigon)\b/i,
+    country: "Vietnam",
+  },
+  {
+    re: /\b(?:Dubai|Abu\s+Dhabi|Sharjah)\b/i,
+    country: "United Arab Emirates",
+  },
+  {
+    re: /\b(?:Doha)\b/i,
+    country: "Qatar",
+  },
+  {
+    re: /\b(?:Riyadh|Jeddah|Dammam)\b/i,
+    country: "Saudi Arabia",
+  },
+  {
+    re: /\b(?:Singapore)\b/i,
+    country: "Singapore",
+  },
+];
+
+type CountryCues = { named: Set<string>; narrowing: string[][] };
+
+/** Every country cue in the text: country names, single-country places, shared places. */
+function countryCues(text: string, cues: CountryCues = { named: new Set(), narrowing: [] }): CountryCues {
+  if (!text?.trim()) return cues;
+  const re = new RegExp(COUNTRY_RE.source, "gi");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (isFalseCountryHit(text, m.index, m[1]!)) continue;
+    // A short code next to a full country name is usually noise (ECTS columns, consultancies).
+    if (/^(UK|USA|UAE)$/i.test(m[1]!) && new RegExp(`\\b(?:${COUNTRY_NAMES})\\b`, "i").test(text.replace(/\b(?:UK|USA|UAE)\b/gi, ""))) {
+      continue;
     }
-    return null;
-  };
-
-  const cityCountry = space.match(
-    new RegExp(
-      `\\b[A-Z][a-zA-Z]+(?:\\s+[A-Z][a-zA-Z]+)?,\\s*(${COUNTRY_NAMES}|UK)\\b`,
-      "i",
-    ),
-  );
-  if (cityCountry?.[1] && !isFalseCountryHit(space, cityCountry.index ?? 0, cityCountry[1])) {
-    return normalizeCountry(cityCountry[1]);
+    const name = normalizeCountry(m[1]!);
+    if (name) cues.named.add(name);
   }
+  for (const { re: place, countries } of PLACE_HINTS) {
+    if (!place.test(text)) continue;
+    if (countries.length === 1) cues.named.add(countries[0]!);
+    else cues.narrowing.push(countries);
+  }
+  for (const { re: city, country } of CITY_TO_COUNTRY) {
+    if (city.test(text)) cues.named.add(country);
+  }
+  return cues;
+}
 
-  return trySpace(space) ?? trySpace(text.slice(0, 1500));
+/**
+ * The one country the cues agree on, else null. Shared places (Punjab) must
+ * agree with a named country; on their own they count only if together they
+ * leave exactly one (never the case for one shared place).
+ */
+function uniqueCountry(cues: CountryCues): string | null {
+  const named = [...cues.named];
+  if (named.length > 1) return null;
+  if (named.length === 1) {
+    const only = named[0]!;
+    return cues.narrowing.every((set) => set.includes(only)) ? only : null;
+  }
+  if (!cues.narrowing.length) return null;
+  const common = cues.narrowing.reduce((acc, set) => acc.filter((c) => set.includes(c)));
+  return common.length === 1 ? common[0]! : null;
+}
+
+/** Country only when exactly one country matches across the texts — never invented. */
+export function countryFromTexts(texts: Array<string | null | undefined>): string | null {
+  const cues: CountryCues = { named: new Set(), narrowing: [] };
+  for (const t of texts) if (t?.trim()) countryCues(t, cues);
+  return uniqueCountry(cues);
+}
+
+/** Opening letterhead / address block where issuer country is usually printed. */
+function letterheadWindow(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  const pages = trimmed
+    .split(/---\s*page\s+\d+\s*---/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const head = pages[0] ?? trimmed;
+  return head.slice(0, 2_000);
+}
+
+function extractCountry(text: string): string | null {
+  return countryFromTexts([educationSearchText(text)]);
+}
+
+/**
+ * After education extraction: deterministic country lookup over the
+ * institution, address and letterhead text (country names plus city / state
+ * hints). Filled only when exactly one country matches; otherwise null.
+ */
+export function inferCountryFromEducation(input: {
+  institution?: string | null;
+  address?: string | null;
+  text?: string | null;
+}): string | null {
+  return countryFromTexts([
+    input.institution,
+    input.address,
+    input.text ? letterheadWindow(input.text) : null,
+  ]);
 }
 
 function extractYears(text: string): {
@@ -660,14 +929,27 @@ export function heuristicsEducationFromText(text: string): EducationExtract {
   extract.degreeTitle = extractTranscriptDegreeTitle(text);
 
   const isDiplomaOnly =
-    /\badvanced\s+diploma\b|\bdiploma\s+(?:of|in)\b|\bcertificate\s+(?:IV\s+|III\s+|II\s+|I\s+)?(?:of|in)\b/i.test(text) &&
-    !/\bbachelor|b\.?\s*sc|b\.?\s*tech|b\.?\s*eng|\bbs\b/i.test(text);
+    /\badvanced\s+diploma\b|\bdiploma\s+(?:of|in)\b|\bdae\b|\bcertificate\s+(?:IV\s+|III\s+|II\s+|I\s+)?(?:of|in)\b/i.test(
+      text,
+    ) &&
+    !/\bbachelor|b\.?\s*sc|b\.?\s*tech|b\.?\s*eng|\bbs\b|master|m\.?\s*e\.?|m\.?\s*sc|mba\b/i.test(
+      text,
+    );
+
+  const hasMaster =
+    /\bmaster(?:'?s)?\s+(?:of|in)\b|\b(?:m\.?\s*eng|m\.?\s*e\.?|meng|msc|m\.?\s*sc|m\.?\s*tech|mba)\b/i.test(
+      text,
+    );
 
   if (!extract.degreeTitle) {
-    if (isDiplomaOnly) {
+    if (hasMaster) {
+      extract.degreeTitle = extractMasterTitle(text);
+    }
+    if (!extract.degreeTitle && isDiplomaOnly) {
       extract.degreeTitle = extractDiplomaTitle(text);
-    } else {
-      extract.degreeTitle = extractDegreeTitle(text);
+    }
+    if (!extract.degreeTitle) {
+      extract.degreeTitle = extractDegreeTitle(text) ?? extractMasterTitle(text) ?? extractDiplomaTitle(text);
     }
   }
 
@@ -702,7 +984,9 @@ function guessDegreeLevel(line: string): DegreeLevelLabel | null {
     return "phd";
   }
   if (
-    /\b(master|m\.?\s*sc|msc|m\.?\s*eng|mba|mphil|postgraduate)\b/i.test(line)
+    /\b(master|m\.?\s*sc|msc|m\.?\s*eng|m\.?\s*e\.?|meng|mba|mphil|postgraduate)\b/i.test(
+      line,
+    )
   ) {
     return "master";
   }

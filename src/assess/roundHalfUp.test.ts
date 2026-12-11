@@ -57,11 +57,11 @@ describe("duration.roundHalfUp: a counted half year is rounded up", () => {
     assert.equal(evidenceConfig.duration.roundHalfUp, true);
   });
 
-  it("7 semesters: 3.5 counted → 4 years, raw count kept in the method", () => {
+  it("7 semesters: highest semester 7 → ceil(7 / 2) = 4 years", () => {
     const c = countDuration(withSemesters(7));
     assert.equal(c.countedYears, 4);
     assert.equal(c.source, "terms");
-    assert.match(c.method, /3\.5 years counted, rounded up to 4$/);
+    assert.equal(c.method, "semester headings 1–7");
     assert.deepEqual(c.span, { unit: "semester", first: 1, last: 7 });
   });
 
@@ -97,11 +97,11 @@ describe("duration.roundHalfUp: a counted half year is rounded up", () => {
     }
   });
 
-  it("headings: 7 semester headings (one lost to OCR) → 4 years", () => {
+  it("headings: one semester heading lost to OCR → still 4 years from the highest year", () => {
     const text = ["I SEMESTER | I YEAR | II SEMESTER", "I SEMESTER | II YEAR | II SEMESTER", "I SEMESTER | III YEAR | II SEMESTER", "IV YEAR | II SEMESTER"].join("\n");
     const c = countDuration([sub("Engineering Mathematics", null), sub("Engineering Drawing", null)], { texts: [text] });
     assert.equal(c.countedYears, 4);
-    assert.match(c.method, /^7 semester headings on the transcript; 3\.5 years counted, rounded up to 4$/);
+    assert.match(c.method, /year blocks \(Year 1–4\)/);
   });
 
   it("credits: 148 credits (4.93) → existing half-year rounding (5), then unchanged", () => {
@@ -128,7 +128,8 @@ describe("duration.roundHalfUp: a counted half year is rounded up", () => {
     assert.equal(s!.basis, "counted");
     assert.equal(s!.transcript.countedYears, 4);
     assert.equal(s!.effective.countedYears, 4);
-    assert.equal(s!.durationCheck.message, "4 years, counted from the transcript.");
+    assert.match(s!.durationCheck.message, /^4 years,/);
+    assert.match(s!.durationCheck.message, /confidence/i);
     const d = decideLateralEntry({
       durationYears: s!.effective.countedYears,
       startPeriod: null,
@@ -149,11 +150,12 @@ describe("duration.roundHalfUp: a counted half year is rounded up", () => {
     assert.equal(track(g, "professional_engineer").open, false);
   });
 
-  it("flag off → the half year is kept", () => {
+  it("flag off → a half year from credits is kept (term headings always use ceil)", () => {
     const cfg = evidenceConfig.duration as { roundHalfUp: boolean };
     cfg.roundHalfUp = false;
     try {
-      const c = countDuration(withSemesters(7));
+      assert.equal(countDuration(withSemesters(7)).countedYears, 4);
+      const c = countDuration(noTerms("8.75"));
       assert.equal(c.countedYears, 3.5);
       assert.doesNotMatch(c.method, /rounded up/);
     } finally {

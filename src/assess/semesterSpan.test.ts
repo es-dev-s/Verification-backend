@@ -232,17 +232,17 @@ describe("semester headings", () => {
     const c = countDuration(rows, { texts: halves });
     assert.equal(c.countedYears, 2);
     assert.equal(c.span?.last, 4);
-    assert.match(c.method, /4 semester headings/);
+    assert.equal(c.method, "semester headings 1–4");
   });
 
-  it("eight numbered semester headings are 4 years", () => {
+  it("I / II semester headings repeated with no year are not counted as blocks", () => {
     const lines: string[] = [];
     for (let y = 1; y <= 4; y++) {
       lines.push("I SEMESTER", `MA${y}01 Engineering Mathematics`, "II SEMESTER", `ME${y}01 Engineering Drawing`);
     }
     const c = countDuration([sub("Engineering Mathematics"), sub("Engineering Drawing")], { texts: [lines.join("\n")] });
-    assert.equal(c.countedYears, 4);
-    assert.equal(c.span?.last, 8);
+    assert.equal(c.countedYears, null);
+    assert.equal(isReliableCount(c), false);
   });
 
   it("a printed year number is the duration", () => {
@@ -274,7 +274,7 @@ describe("semester headings", () => {
 });
 
 describe("duration counts the span studied", () => {
-  it("GTU-style transcript (SEM 3–8, exam sessions per row) → 3 years", () => {
+  it("GTU-style transcript (SEM 3–8, exam sessions per row) → highest 8 → 4 years", () => {
     const raw = gtuRows();
     // Before: exam-session labels give no term, so nothing is counted from periods.
     assert.equal(isReliableCount(countDuration(raw)), false);
@@ -283,9 +283,9 @@ describe("duration counts the span studied", () => {
     assert.equal(rows.find((r) => r.code === "3171902")!.yearOrSemester, "SEM :7");
     const c = countDuration(rows);
     assert.equal(c.source, "terms");
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
     assert.equal(c.finalYear, 4);
-    assert.match(c.method, /semesters 3–8/);
+    assert.match(c.method, /semester headings 3–8 \(highest 8\); semesters 1–2 not shown/);
     assert.equal(startPeriodOf(rows)?.index, 3);
   });
 
@@ -293,7 +293,8 @@ describe("duration counts the span studied", () => {
     const text = gtuText();
     const rows = applyTextPeriods(gtuRows(), [{ id: "t1", text }]).map(withTermIndex);
     const view = lateralEntryForCase({ infos: [bachelor([text])], rows, fieldSources: [] });
-    assert.equal(view?.durationYears, 3);
+    // 4-year programme, but the transcript starts at semester 3: still asked.
+    assert.equal(view?.durationYears, 4);
     assert.equal(view?.step, "ask");
     assert.equal(view?.startPeriod, "semester 3");
     assert.ok(view?.contradiction.reasons.includes("the transcript shows admission type D2D"));
@@ -317,21 +318,25 @@ describe("duration counts the span studied", () => {
     assert.equal(lateralEntryForCase({ infos: [bachelor()], rows, fieldSources: [] })?.route, 1);
   });
 
-  it("roman-numeral semesters V–VIII → 2 years", () => {
+  it("roman-numeral semesters V–VIII only: half the programme missing → partial record, not trusted", () => {
     const rows = ["V", "VI", "VII", "VIII"].flatMap((r) => [sub(`A ${r}`, `Semester ${r}`), sub(`B ${r}`, `Semester ${r}`)]);
-    assert.equal(countDuration(rows).countedYears, 2);
+    const c = countDuration(rows);
+    assert.equal(c.countedYears, 4);
+    assert.equal(isReliableCount(c), false);
+    assert.match(c.method, /partial record/);
   });
 
-  it("years-based spans: Year 2–4 → 3 years, Year 1–3 → 3 years", () => {
+  it("years-based: highest year decides (Year 2–4 → 4, Year 1 missing; Year 1–3 → 3)", () => {
     const y24 = [2, 3, 4].flatMap((y) => [sub(`A${y}`, `Year ${y}`), sub(`B${y}`, `Year ${y}`)]);
     const c = countDuration(y24);
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
+    assert.deepEqual(c.missingEarlyTerms, [1]);
     assert.equal(c.finalYear, 4);
     const y13 = [1, 2, 3].flatMap((y) => [sub(`A${y}`, `Year ${y}`), sub(`B${y}`, `Year ${y}`)]);
     assert.equal(countDuration(y13).countedYears, 3);
   });
 
-  it("mixed 'Year 2 Semester 1' labels with year rows count the span", () => {
+  it("mixed 'Year 2 Semester 1' labels with year rows → highest Year 4 Semester 2 → 4 years", () => {
     const rows = [
       sub("A", "Year 2 Semester 1"),
       sub("B", "Year 2 Semester 2"),
@@ -340,7 +345,7 @@ describe("duration counts the span studied", () => {
       sub("E", "Year 4 Semester 2"),
     ];
     const c = countDuration(rows);
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
     assert.equal(startPeriodOf(rows)?.index, 3);
   });
 

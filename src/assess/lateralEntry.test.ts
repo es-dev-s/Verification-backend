@@ -204,6 +204,18 @@ describe("lateral entry: case view", () => {
       }),
       null,
     );
+    assert.equal(
+      lateralEntryForCase({
+        infos: [{
+          ...bachelor(3, "Bachelor of Business Administration"),
+          fieldOfStudy: "Business (non-engineering)",
+          fieldOfStudyId: "business",
+        }],
+        rows: engRows(),
+        fieldSources: [],
+      }),
+      null,
+    );
   });
 
   it("asks only for a bachelor under four years", () => {

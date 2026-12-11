@@ -12,6 +12,7 @@ import { getOcrQueue, ocrJobId } from "../lib/queues.js";
 import { extractWithRetry } from "./extractRetry.js";
 import {
   decideExtractStep,
+  isMissingFastExtractRoute,
   shouldStartFastExtract,
   shouldStartOcrExtract,
 } from "./extractRoute.js";
@@ -50,7 +51,7 @@ export async function processFastExtractJob(documentId: string): Promise<void> {
       await markExtractFailed(documentId, "please re-upload");
       return;
     }
-    const result = await extractWithRetry(
+    let result = await extractWithRetry(
       () => callExtractor(bytes, doc.format, doc.originalName, "/extract-text-fast", FAST_EXTRACT_TIMEOUT_MS),
       {
         retries: 1,
@@ -62,6 +63,23 @@ export async function processFastExtractJob(documentId: string): Promise<void> {
         },
       },
     );
+    // Deployed extractors that predate /extract-text-fast return 404 — use the full route.
+    if (!result.ok && isMissingFastExtractRoute(result.error)) {
+      console.warn(
+        `[extract] doc=${documentId} /extract-text-fast missing (${result.error}) — falling back to /extract-text`,
+      );
+      result = await extractWithRetry(
+        () => callExtractor(bytes, doc.format, doc.originalName, "/extract-text", config.extractTimeoutMs),
+        {
+          retries: 1,
+          delayMs: 2000,
+          scanned: doc.format !== "DOCX",
+          onRetry: (error) => {
+            console.warn(`[extract] doc=${documentId} ${error} — retrying once`);
+          },
+        },
+      );
+    }
     const step = decideExtractStep(result);
     if (step === "ocr") {
       console.log(`[extract] doc=${documentId} needs OCR — queued`);
@@ -183,7 +201,7 @@ async function saveExtractedText(
   doc: { caseId: string; type: string },
   documentId: string,
   result: ExtractorResult,
-): Promise<void> {
+): Promise<string> {
   for (const w of result.warnings ?? []) {
     console.warn(`[extract] doc=${documentId} warning: ${w}`);
   }
@@ -204,6 +222,43 @@ async function saveExtractedText(
   if (doc.type === "CV" || doc.type === "TRANSCRIPT" || doc.type === "CERTIFICATE") {
     await ensureClientNameFromCv(doc.caseId);
   }
+  return cleaned;
+}
+
+/**
+ * OCR a photo (PNG/JPG) and store the text so the education LLM reads words,
+ * not an empty or non-OCR extract. No-op when the file bytes are already gone.
+ */
+export async function readImageWithOcr(doc: {
+  id: string;
+  caseId: string;
+  type: string;
+  format: DocumentFormat;
+  originalName: string;
+}): Promise<string | null> {
+  const bytes = await loadBlob(doc.id);
+  if (!bytes) {
+    console.warn(`[extract] image doc=${doc.id} OCR skipped — file bytes are gone`);
+    return null;
+  }
+  const result = await extractWithRetry(
+    () => callExtractor(bytes, doc.format, doc.originalName, "/extract-text", config.extractTimeoutMs),
+    {
+      retries: 1,
+      delayMs: 2000,
+      scanned: true,
+      onRetry: (error) => {
+        console.warn(`[extract] image doc=${doc.id} ${error} — retrying OCR once`);
+      },
+    },
+  );
+  if (decideExtractStep(result) !== "text") {
+    console.warn(
+      `[extract] image doc=${doc.id} OCR produced no text (${result.error ?? result.method ?? "empty"})`,
+    );
+    return null;
+  }
+  return saveExtractedText(doc, doc.id, result);
 }
 
 async function callExtractor(

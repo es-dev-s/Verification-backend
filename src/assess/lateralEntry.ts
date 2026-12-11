@@ -29,7 +29,7 @@ import {
 import type { QualificationInfo } from "./qualificationCheck.js";
 import type { RubricSubject } from "./loadRubric.js";
 import { matchSubjectsSync, type MatchOptions } from "./matchSubjects.js";
-import { parseTerm } from "./qualificationEvidence.js";
+import { countDuration, parseTerm } from "./qualificationEvidence.js";
 import {
   extractedSubjectSchema,
   type ExtractedSubjectRow,
@@ -272,7 +272,43 @@ export function withAnswer(
 // Transcript signals
 // ---------------------------------------------------------------------------
 
-/** First period on the transcript (semester / trimester / quarter / year). Null for calendar-only rows. */
+/**
+ * Starting term for the lateral-entry check, from the same term headings as
+ * the duration detector (countDuration: every page of the transcript text plus
+ * the row periods): the lowest unique term number printed anywhere. Terms
+ * 1..N-1 below it are absent from the whole transcript by construction. Null
+ * when no term heading is printed (never guessed from a few row labels).
+ */
+export function transcriptStartPeriod(
+  rows: readonly ExtractedSubjectRow[],
+  texts: readonly string[] = [],
+): { index: number; label: string } | null {
+  const c = countDuration(
+    rows.filter((r) => !r.isRepeat),
+    { texts },
+  );
+  const span = c.span;
+  const start = span ? { index: span.first, label: `${span.unit} ${span.first}` } : null;
+  console.info(
+    `[lateral-entry] start=${start?.label ?? "none"} span=${JSON.stringify(span)} missing=${JSON.stringify(
+      span && span.first > 1 ? Array.from({ length: span.first - 1 }, (_, i) => i + 1) : [],
+    )} rowStart=${startPeriodOf(rows)?.label ?? "none"} method=${JSON.stringify(c.method)}`,
+  );
+  return start;
+}
+
+/** True when the transcript starts at the second year (semester 3, trimester 4, quarter 5 or year 2). */
+function startsAtSecondYear(start: { index: number; label: string } | null): boolean {
+  if (!start) return false;
+  const unit = start.label.split(" ")[0];
+  const perYear = unit === "semester" || unit === "term" ? 2 : unit === "trimester" ? 3 : unit === "quarter" ? 4 : 1;
+  return start.index === perYear + 1;
+}
+
+/**
+ * First period on the subject rows alone (semester / trimester / quarter / year).
+ * Diagnostic only: the lateral-entry check uses transcriptStartPeriod.
+ */
 export function startPeriodOf(
   rows: readonly ExtractedSubjectRow[],
 ): { index: number; label: string } | null {
@@ -387,12 +423,15 @@ export function decideLateralEntry(input: {
       route: 4,
       step: "done",
       reason:
-        "The programme duration could not be counted from the transcript. Enter it in Transcript data, otherwise this case goes to manual review.",
+        "Duration couldn't be determined from the transcript. Enter it in Transcript data, otherwise this case goes to manual review.",
       flagged: false,
       contradiction,
     };
   }
-  if (d >= FOUR_YEARS) {
+  // Duration is the programme length (highest term printed), so a transcript
+  // that starts at semester 3 can still be a 4-year programme: ask anyway.
+  const startsLate = (input.startPeriod?.index ?? 1) > 1;
+  if (d >= FOUR_YEARS && !startsLate) {
     return {
       route: 1,
       step: "done",
@@ -511,7 +550,7 @@ export function lateralEntryView(input: {
   const q = input.summaries.find((s) => s.degreeLevel === LATERAL_DEGREE_LEVEL);
   if (!q || (q.award !== "bachelor" && q.award !== "honours")) return null;
   const durationYears = q.effective.countedYears ?? null;
-  const startPeriod = startPeriodOf(input.rows);
+  const startPeriod = transcriptStartPeriod(input.rows, input.texts ?? []);
   const credit = creditEntriesOf(input.rows, input.texts ?? [], input.title ?? null);
   const admission = admissionNoteOf(input.texts ?? []);
   const priorSubjectsRead = Boolean(
@@ -653,8 +692,8 @@ export function sameFieldDiplomaLateral(input: {
   const diplomaField = identifyDegreeField([diploma.title, diploma.fieldOfStudy].filter(Boolean).join(" "));
   if (!bachelorField || !diplomaField || bachelorField.id !== diplomaField.id) return null;
   const bachelorRows = input.rows.filter((r) => r.qualification === "bachelor" && !r.isRepeat);
-  const start = startPeriodOf(bachelorRows);
-  if (!start || start.index !== 3) return null;
+  const start = transcriptStartPeriod(bachelorRows, bachelor.texts ?? []);
+  if (!startsAtSecondYear(start)) return null;
   const priorStudyRows = input.rows.filter((r) => r.qualification === "diploma" && !r.isRepeat);
   if (!priorStudyRows.length) return null;
   const years = bachelor.countedYearsOverride;

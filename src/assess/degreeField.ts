@@ -13,7 +13,8 @@
  * 4. When the field maps to a PE ANZSCO, remaining occupations except that
  *    match and ET lose FIELD_MATCH_PENALTY_PP.
  */
-import { assessConfig } from "./config.js";
+import { assessConfig, FIELD_MISMATCH_PENALTY } from "./config.js";
+import { studyFieldById, type StudyFieldDef } from "./fieldOfStudyList.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
 
 const ET_CODE = "233914";
@@ -24,6 +25,21 @@ function normalizeCode(code: string | null | undefined): string {
 
 /** Percentage points removed from unmatched PE occupations (doc section 5). */
 export const FIELD_MATCH_PENALTY_PP = assessConfig.fieldMatchPenaltyPp;
+
+/** Related-sibling mismatch penalty (default 5; value to be confirmed by the team). */
+export const FIELD_MISMATCH_PENALTY_PP = FIELD_MISMATCH_PENALTY;
+
+function codesOf(list: readonly string[] | undefined): string[] {
+  return (list ?? []).map(normalizeCode).filter(Boolean);
+}
+
+function studyMatchingCodes(study: StudyFieldDef): string[] {
+  return codesOf(study.matchingAnzsco.length ? study.matchingAnzsco : study.anzscoCodes);
+}
+
+function studyRelatedCodes(study: StudyFieldDef): string[] {
+  return codesOf(study.relatedAnzsco);
+}
 
 export type DegreeFieldId =
   | "geotechnical"
@@ -96,13 +112,22 @@ const OCCUPATION_EXTRA_KEYWORDS: Record<string, readonly string[]> = {
 };
 
 export type DegreeFieldSelection = {
-  fieldId: DegreeFieldId | null;
+  /** Legacy FIELD_DEFS id, or shared list id when the assessor picked a field. */
+  fieldId: DegreeFieldId | string | null;
   label: string | null;
   sourceTitle: string;
   matchedAnzsco: string | null;
   matchedTitle: string | null;
+  /** All PE codes this field maps to (shared list); used for the 15pp exemption. */
+  matchedAnzscoCodes?: readonly string[];
   /** True when section 5's extra 15% applies. */
   penaltyApplies: boolean;
+  /**
+   * True when field came from the shared field-of-study list (assessor id).
+   * Related-sibling keep + FIELD_MISMATCH_PENALTY only apply in that case;
+   * title-keyword detection keeps the stricter legacy filter.
+   */
+  confirmedStudyField?: boolean;
 };
 
 const GENERIC_OCC_WORDS = new Set([
@@ -165,8 +190,33 @@ export function bachelorTitleForField(quals: readonly QualificationInfo[]): stri
     .join(" ");
 }
 
+function selectionFromStudyField(study: StudyFieldDef, sourceTitle: string): DegreeFieldSelection {
+  const codes = studyMatchingCodes(study);
+  return {
+    fieldId: study.id,
+    label: study.label,
+    sourceTitle,
+    matchedAnzsco: codes[0] ?? null,
+    matchedTitle: study.matchedTitle,
+    matchedAnzscoCodes: codes,
+    penaltyApplies: codes.length > 0,
+    confirmedStudyField: true,
+  };
+}
+
+/**
+ * Prefer the assessor-selected shared list id when present; otherwise the
+ * legacy title-keyword table (unchanged for existing free-text / title cases).
+ */
 export function selectDegreeField(quals: readonly QualificationInfo[]): DegreeFieldSelection {
   const sourceTitle = bachelorTitleForField(quals);
+  const titled = quals.filter((q) => (q.title ?? "").trim() || (q.fieldOfStudy ?? "").trim() || q.fieldOfStudyId);
+  const bachelor = titled.find(isBachelorLike) ?? titled[0];
+  const studyId = bachelor?.fieldOfStudyId?.trim() || null;
+  if (studyId && studyId !== "others") {
+    const study = studyFieldById(studyId);
+    if (study) return selectionFromStudyField(study, sourceTitle);
+  }
   const def = identifyDegreeField(sourceTitle);
   return {
     fieldId: def?.id ?? null,
@@ -174,7 +224,9 @@ export function selectDegreeField(quals: readonly QualificationInfo[]): DegreeFi
     sourceTitle,
     matchedAnzsco: def?.matchedAnzsco ?? null,
     matchedTitle: def?.matchedTitle ?? null,
+    matchedAnzscoCodes: def?.matchedAnzsco ? [def.matchedAnzsco] : [],
     penaltyApplies: Boolean(def?.matchedAnzsco),
+    confirmedStudyField: false,
   };
 }
 
@@ -204,10 +256,24 @@ function occupationKeywords(anzscoCode: string, title: string): string[] {
   return [...new Set([...fromTitle, ...extras])];
 }
 
-function occupationMatchesField(anzscoCode: string, title: string, field: DegreeFieldDef): boolean {
+function occupationMatchesField(
+  anzscoCode: string,
+  title: string,
+  field: Pick<DegreeFieldDef, "keywords">,
+): boolean {
   const occKeys = occupationKeywords(anzscoCode, title);
   const occBlob = `${title} ${occKeys.join(" ")}`;
   return field.keywords.some((k) => titleHasKeyword(occBlob, k) || occKeys.includes(k.toLowerCase()));
+}
+
+function fieldDefForSelection(selection: DegreeFieldSelection): Pick<DegreeFieldDef, "keywords"> | null {
+  if (!selection.fieldId) return null;
+  const legacy = FIELD_DEFS.find((d) => d.id === selection.fieldId);
+  if (legacy) return legacy;
+  const study = studyFieldById(selection.fieldId);
+  if (!study) return null;
+  const keywords = study.aliases.length ? study.aliases : [study.label];
+  return { keywords };
 }
 
 /** Building and Engineering Technicians nec stays available on every diploma field. */
@@ -226,7 +292,7 @@ export function keepAssociateOccupation(
 ): boolean {
   if (normalizeCode(anzscoCode) === ASSOCIATE_NEC_CODE) return true;
   if (!selection?.fieldId) return true;
-  const def = FIELD_DEFS.find((d) => d.id === selection.fieldId) ?? null;
+  const def = fieldDefForSelection(selection);
   if (!def) return true;
   return occupationMatchesField(anzscoCode, occupationTitle, def);
 }
@@ -242,6 +308,7 @@ export function selectDiplomaField(quals: readonly QualificationInfo[]): DegreeF
 /**
  * Whether a Professional Engineer occupation stays in the scored list.
  * ET is not filtered here (callers skip this for the technologist track).
+ * Confirmed shared-list fields also keep relatedAnzsco siblings (penalised).
  */
 export function keepProfessionalEngineer(
   anzscoCode: string,
@@ -249,23 +316,87 @@ export function keepProfessionalEngineer(
   selection: DegreeFieldSelection,
 ): boolean {
   if (normalizeCode(anzscoCode) === ET_CODE) return true;
-  const def = selection.fieldId
-    ? FIELD_DEFS.find((d) => d.id === selection.fieldId) ?? null
-    : null;
+  const study =
+    selection.confirmedStudyField && selection.fieldId
+      ? studyFieldById(selection.fieldId)
+      : null;
+  if (study) {
+    const matching = studyMatchingCodes(study);
+    const related = studyRelatedCodes(study);
+    if (matching.length || related.length) {
+      const code = normalizeCode(anzscoCode);
+      if (matching.includes(code) || related.includes(code)) return true;
+      // Listed field with PE codes: drop unrelated PE occupations.
+      if (matching.length) return false;
+    }
+    // Shared-list fields with no PE mapping: keep occupations whose keywords
+    // appear in the degree title (same as an unidentified field).
+    if (!matching.length) {
+      return occupationKeywords(anzscoCode, occupationTitle).some((k) =>
+        titleHasKeyword(selection.sourceTitle, k),
+      );
+    }
+  }
+  const def = fieldDefForSelection(selection);
   if (def) return occupationMatchesField(anzscoCode, occupationTitle, def);
   return occupationKeywords(anzscoCode, occupationTitle).some((k) =>
     titleHasKeyword(selection.sourceTitle, k),
   );
 }
 
+/** True when this PE code is a related sibling of the confirmed study field. */
+export function isRelatedFieldMismatch(
+  anzscoCode: string,
+  selection: DegreeFieldSelection,
+): boolean {
+  if (!selection.confirmedStudyField || !selection.fieldId) return false;
+  const study = studyFieldById(selection.fieldId);
+  if (!study || study.id === "others" || study.business) return false;
+  const code = normalizeCode(anzscoCode);
+  if (code === ET_CODE) return false;
+  const matching = studyMatchingCodes(study);
+  const related = studyRelatedCodes(study);
+  if (!related.length) return false;
+  if (matching.includes(code)) return false;
+  return related.includes(code);
+}
+
+export function fieldMismatchReasonText(
+  fieldLabel: string | null | undefined,
+  occupationTitle: string | null | undefined,
+): string {
+  const field = (fieldLabel ?? "this field").trim() || "this field";
+  const short = (occupationTitle ?? "this occupation")
+    .replace(/\s+Engineer$/i, "")
+    .replace(/\s+Architect$/i, "")
+    .trim();
+  return `Field of study is ${field}, not ${short || "this occupation"}`;
+}
+
 export function fieldPenaltyAppliesTo(
   anzscoCode: string,
   selection: DegreeFieldSelection,
 ): boolean {
-  if (!selection.penaltyApplies || !selection.matchedAnzsco) return false;
+  if (!selection.penaltyApplies) return false;
+  // Related siblings use the smaller FIELD_MISMATCH_PENALTY instead.
+  if (isRelatedFieldMismatch(anzscoCode, selection)) return false;
+  const codes = (selection.matchedAnzscoCodes?.length
+    ? selection.matchedAnzscoCodes
+    : selection.matchedAnzsco
+      ? [selection.matchedAnzsco]
+      : []
+  ).map(normalizeCode);
+  if (!codes.length) return false;
   const code = normalizeCode(anzscoCode);
   if (code === ET_CODE) return false;
-  if (code === normalizeCode(selection.matchedAnzsco)) return false;
+  if (codes.includes(code)) return false;
+  // Confirmed study field with related list: unrelated PE are already filtered out.
+  if (selection.confirmedStudyField && selection.fieldId) {
+    const study = studyFieldById(selection.fieldId);
+    if (study && (studyMatchingCodes(study).length || studyRelatedCodes(study).length)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -277,4 +408,54 @@ export function applyFieldMatchPenalty<T extends { confidenceScore: number }>(
   if (!fieldPenaltyAppliesTo(anzscoCode, selection)) return scored;
   const next = Math.max(0, Math.round((scored.confidenceScore - FIELD_MATCH_PENALTY_PP) * 10) / 10);
   return { ...scored, confidenceScore: next };
+}
+
+/**
+ * Points removed from a related sibling so the matching occupation ranks first.
+ * Default FIELD_MISMATCH_PENALTY; when a matching occupation was scored, at
+ * least (related − matching) + 1 so the match always stays ahead.
+ */
+export function fieldMismatchPenaltyAmount(
+  relatedScore: number,
+  matchingScore: number | null | undefined,
+): number {
+  const base = FIELD_MISMATCH_PENALTY_PP;
+  if (matchingScore == null || !Number.isFinite(matchingScore)) return base;
+  const needed = relatedScore - matchingScore + 1;
+  const raw = Math.max(base, needed);
+  return Math.round(raw * 10) / 10;
+}
+
+/**
+ * Subtract a related-sibling mismatch penalty from the occupation card score.
+ * Matching codes, ET, Others/Business, and unrelated occupations are untouched.
+ * Pass matchingScore when a matching PE was scored so ranking stays correct.
+ */
+export function applyFieldMismatchPenalty<
+  T extends {
+    confidenceScore: number;
+    fieldMismatchPenalty?: number;
+    fieldMismatchReason?: string;
+    title?: string | null;
+  },
+>(
+  scored: T,
+  anzscoCode: string,
+  selection: DegreeFieldSelection,
+  occupationTitle?: string | null,
+  matchingScore?: number | null,
+): T & { fieldMismatchPenalty?: number; fieldMismatchReason?: string } {
+  if (!isRelatedFieldMismatch(anzscoCode, selection)) return scored;
+  const penalty = fieldMismatchPenaltyAmount(scored.confidenceScore, matchingScore);
+  const next = Math.max(0, Math.round((scored.confidenceScore - penalty) * 10) / 10);
+  const reason = fieldMismatchReasonText(
+    selection.label,
+    occupationTitle ?? scored.title ?? null,
+  );
+  return {
+    ...scored,
+    confidenceScore: next,
+    fieldMismatchPenalty: penalty,
+    fieldMismatchReason: reason,
+  };
 }

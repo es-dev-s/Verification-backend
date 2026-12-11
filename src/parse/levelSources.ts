@@ -9,6 +9,7 @@ import { sanitizeEducationExtract } from "./sanitizeExtracted.js";
 import {
   educationExtractSchema,
   educationMultiExtractSchema,
+  educationMultiFromModel,
   type DegreeLevelLabel,
   type DocumentTypeLabel,
   type EducationExtract,
@@ -33,8 +34,8 @@ const emptyExtract = (): EducationExtract => ({
 
 /**
  * Turn the Groq output into one extract per document.
- * fallback is true only when Groq failed (groqFailed) or every field came back
- * empty. A level mismatch is reported separately and never sets fallback.
+ * fallback is true only when Groq failed (groqFailed). Empty or unexpected
+ * fields never set it. A level mismatch is reported separately and never sets fallback.
  */
 export function resolveLevelSources(input: {
   labeled: LabeledLevelDoc[];
@@ -47,24 +48,30 @@ export function resolveLevelSources(input: {
   fallback: boolean;
   levelMismatches: LevelMismatch[];
   emptyFields: boolean;
+  /** Groq left a degree title empty and it was filled from the page text. */
+  titleFilledFromText: boolean;
 } {
   const { labeled, degreeLevel } = input;
   let data = input.data;
   let fallback = input.groqFailed;
+  let titleFilledFromText = false;
 
-  const multi = educationMultiExtractSchema.safeParse(data);
-  const byId = new Map(
-    (multi.success ? multi.data.sources : []).map((s) => [s.documentId, s]),
-  );
+  const multi = educationMultiExtractSchema.safeParse(educationMultiFromModel(data));
+  const returned = multi.success ? multi.data.sources : [];
+  const byId = new Map(returned.map((s) => [s.documentId, s]));
+  const anyIdMatches = labeled.some((d) => byId.has(d.documentId));
 
-  let sources: PerSourceEducation[] = labeled.map((d) => {
-    const raw = byId.get(d.documentId);
+  let sources: PerSourceEducation[] = labeled.map((d, i) => {
+    // A missing or mistyped documentId does not discard the read: match by position.
+    const raw = byId.get(d.documentId) ?? (!anyIdMatches && returned.length === labeled.length ? returned[i] : undefined);
     const parsed = raw ? educationExtractSchema.safeParse(raw) : null;
-    const extract = parsed?.success ? parsed.data : emptyExtract();
+    const extract = sanitizeEducationExtract(parsed?.success ? parsed.data : emptyExtract());
+    const filled = fillEmptyEducationFields(extract, d.text, { isCv: d.documentType === "CV" });
+    if (!extract.degreeTitle?.trim() && filled.degreeTitle?.trim()) titleFilledFromText = true;
     return {
       documentId: d.documentId,
       documentType: d.documentType,
-      extract: fillEmptyEducationFields(sanitizeEducationExtract(extract), d.text),
+      extract: filled,
       degreeLevel,
     };
   });
@@ -78,7 +85,10 @@ export function resolveLevelSources(input: {
         s.extract.end,
     ),
   );
-  if (!anyValue) {
+  // Only a failed call (input.groqFailed: after its retry, or unparseable JSON)
+  // uses the heuristics. A model answer with blank fields stays the model's
+  // answer; blanks were already filled from the page text above.
+  if (!anyValue && input.groqFailed) {
     sources = heuristicsPerSource(labeled).map((s) => ({
       ...s,
       extract: sanitizeEducationExtract(s.extract),
@@ -102,5 +112,5 @@ export function resolveLevelSources(input: {
     return { ...s, extract: checked.extract };
   });
 
-  return { sources, data, fallback, levelMismatches, emptyFields: !anyValue };
+  return { sources, data, fallback, levelMismatches, emptyFields: !anyValue, titleFilledFromText };
 }

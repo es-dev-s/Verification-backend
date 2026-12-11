@@ -184,20 +184,19 @@ describe("assessor-selected occupation (Gate 1 manual review)", () => {
     assert.equal(r.assessorSelected, undefined);
   });
 
-  it("scores only the chosen occupation, keeps the gate as manual review and marks the result", () => {
+  it("unlocks full occupation scores on manual review; selection only marks the result", () => {
     const r = assessExtractedSubjects(ENG, { qualifications: MANUAL_REVIEW, manualSelection: mech.selection });
     assert.equal(r.gate1?.result, "manual_review");
     assert.equal(r.assessorSelected?.occupationId, mech.selection.occupationId);
     assert.equal(r.assessorSelected?.anzscoCode, "233512");
     assert.equal(r.assessorSelected?.source, "assessor");
-    assert.deepEqual(
-      (r.candidates ?? []).map((c) => c.anzscoCode),
-      ["233512"],
-    );
-    const c = r.candidates![0]!;
-    assert.ok(c.matches.length > 0, "matched subjects are shown");
-    assert.ok(Array.isArray(c.unmatched));
-    assert.ok(c.missingSubjects.tier1 && c.missingSubjects.tier2);
+    const codes = (r.candidates ?? []).map((c) => c.anzscoCode.replace(/\s+/g, ""));
+    assert.ok(codes.includes("233512"), "chosen occupation is among scored cards");
+    assert.ok(codes.length > 1, "Issue 5: full list scored, not only the pick");
+    const mechCard = (r.candidates ?? []).find((c) => c.anzscoCode.replace(/\s+/g, "") === "233512")!;
+    assert.ok(mechCard.matches.length > 0, "matched subjects are shown");
+    assert.ok(Array.isArray(mechCard.unmatched));
+    assert.ok(mechCard.missingSubjects.tier1 && mechCard.missingSubjects.tier2);
     assert.equal(riskGateBlockReason(r), null);
   });
 

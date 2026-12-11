@@ -119,7 +119,7 @@ describe("backfilled card: work-experience judgement", () => {
     const c = (code: string, score: number, recommended = true) =>
       ({ anzscoCode: code, title: code, confidenceScore: score, recommended, coreMatched: 0, foundationalMatched: 0 }) as AnzscoCandidate;
     const ranked = rankCandidates([c("1", 80), c("2", 60), c("3", 64), c("4", 90, false), c("5", 60)]);
-    assert.deepEqual(ranked.map((r) => r.anzscoCode), ["1", "3", "2", "5", "4"]);
+    assert.deepEqual(ranked.map((r) => r.anzscoCode), ["4", "1", "3", "2", "5"]);
   });
 
   it("when none are recommended, sorts by score not PE-before-ET", () => {

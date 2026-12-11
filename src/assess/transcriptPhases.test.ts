@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { deriveAwardDetails, fieldOfStudyFromTitle, parseAwardLevel } from "./awardDetails.js";
+import {
+  deriveAwardDetails,
+  displayDegreeTitle,
+  fieldOfStudyFromTitle,
+  parseAwardLevel,
+} from "./awardDetails.js";
+import { matchStudyFieldText } from "./fieldOfStudyList.js";
 import { evaluateGate1 } from "./gate1.js";
 import { listVocationalOccupations } from "./loadRubric.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
@@ -81,9 +87,26 @@ describe("Phase 1: award level and field of study", () => {
     assert.equal(fieldOfStudyFromTitle("Bachelor of Civil Engineering"), "Civil Engineering");
     assert.equal(fieldOfStudyFromTitle("B.Tech Mechanical Engineering"), "Mechanical Engineering");
     assert.equal(fieldOfStudyFromTitle("Bachelor of Science Computer Science"), "Computer Science");
-    assert.equal(fieldOfStudyFromTitle("Bachelor of Engineering"), "Engineering");
+    assert.equal(fieldOfStudyFromTitle("Bachelor of Engineering"), null);
     assert.equal(fieldOfStudyFromTitle("Bachelor of Science"), null);
     assert.equal(fieldOfStudyFromTitle(null), null);
+  });
+
+  it("reads ME Electrical as Master of Engineering + Electrical", () => {
+    assert.equal(fieldOfStudyFromTitle("ME Electrical"), "Electrical");
+    assert.equal(fieldOfStudyFromTitle("Master of Engineering (Electrical)"), "Electrical");
+    // Specialisation stays in the shown title (not truncated to bare award).
+    assert.equal(
+      displayDegreeTitle("Master of Engineering (Electrical)"),
+      "Master of Engineering (Electrical)",
+    );
+    const d = deriveAwardDetails({
+      degreeLevel: "master",
+      title: "Master of Engineering (Electrical)",
+    });
+    assert.equal(d.awardLevel, "master");
+    assert.equal(d.aqfLevel, 9);
+    assert.equal(d.fieldOfStudy, "Electrical");
   });
 
   it("reads the field from a branch line when the title has no specialisation", () => {
@@ -94,6 +117,50 @@ describe("Phase 1: award level and field of study", () => {
     });
     assert.equal(d.awardLevel, "bachelor");
     assert.equal(d.fieldOfStudy, "Mechanical Engineering");
+  });
+
+  it("strips Student/Major labels and keeps Australian specialisations for field + AQF", () => {
+    const student = deriveAwardDetails({
+      degreeLevel: "bachelor",
+      title: "Bachelor of Engineering (Honours) Student",
+    });
+    assert.equal(student.awardLevel, "honours");
+    assert.equal(student.aqfLevel, 8);
+    assert.notEqual(student.fieldOfStudy, "Student");
+    assert.equal(student.fieldOfStudy, null);
+
+    const major = deriveAwardDetails({
+      degreeLevel: "bachelor",
+      title: "Bachelor of Science in Mechatronics Engineering Major",
+    });
+    assert.equal(major.fieldOfStudy, "Mechatronics Engineering");
+    assert.equal(matchStudyFieldText(major.fieldOfStudy)?.id, "mechatronics");
+
+    const ausMech = deriveAwardDetails({
+      degreeLevel: "bachelor",
+      title: "Bachelor of Engineering (Honours) (Mechanical)",
+    });
+    assert.equal(
+      displayDegreeTitle("Bachelor of Engineering (Honours) (Mechanical)"),
+      "Bachelor of Engineering (Honours) (Mechanical)",
+    );
+    assert.equal(ausMech.awardLevel, "honours");
+    assert.equal(ausMech.aqfLevel, 8);
+    assert.equal(ausMech.fieldOfStudy, "Mechanical");
+    assert.equal(matchStudyFieldText(ausMech.fieldOfStudy)?.id, "mechanical");
+    assert.notEqual(matchStudyFieldText("Engineering")?.id, "electrical_electronics");
+
+    const engMgmt = deriveAwardDetails({
+      degreeLevel: "bachelor",
+      title: "Bachelor of Engineering in Engineering Management",
+    });
+    assert.equal(
+      displayDegreeTitle("Bachelor of Engineering in Engineering Management"),
+      "Bachelor of Engineering in Engineering Management",
+    );
+    assert.equal(engMgmt.fieldOfStudy, "Engineering Management");
+    // No exact dropdown option — leave empty (never default Electrical & Electronics).
+    assert.equal(matchStudyFieldText(engMgmt.fieldOfStudy), null);
   });
 
   it("parses stored award values", () => {
@@ -160,7 +227,7 @@ describe("Phase 3: duration from Transcript data (no Step 1 duration)", () => {
     assert.equal(s!.effective.countedYears, null);
     assert.equal(s!.durationCheck.status, "missing");
     assert.equal(s!.durationCheck.ok, false);
-    assert.match(s!.durationCheck.message, /Transcript data/);
+    assert.match(s!.durationCheck.message, /couldn't be determined|manual review|programme length/i);
   });
 
   it("an old stored Step 1 duration is ignored", () => {

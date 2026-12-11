@@ -4,6 +4,8 @@ import type { DegreeFieldSelection } from "./degreeField.js";
 import type { SpecialisationResult } from "./specialisation.js";
 import type { LateralEntryView } from "./lateralEntry.js";
 import type { BusinessDegreeFlag } from "./businessDegree.js";
+import type { DurationUncertainFlag, DurationUnknownFlag } from "./durationUncertain.js";
+import type { FieldNotListedFlag } from "./fieldOfStudyList.js";
 
 export const qualificationTypeSchema = z.enum([
   "bachelor",
@@ -47,21 +49,54 @@ export const extractedSubjectSchema = z.object({
 export type ExtractedSubjectRow = z.infer<typeof extractedSubjectSchema>;
 
 /** LLM response for subject extraction — names (+ unit code when printed). */
-export const subjectExtractLlmItemSchema = z.object({
-  name: z.string().min(1),
+const subjectExtractLlmItemRawSchema = z.object({
+  name: z.string().min(1).optional(),
+  /** Compact key for name. */
+  n: z.string().min(1).optional(),
   /** Unit / course code printed next to the name (vocational transcripts). */
   code: z.string().nullable().optional(),
+  c: z.string().nullable().optional(),
   /** Credit points / hours printed for the subject (null when not printed). */
   credits: z.union([z.number(), z.string()]).nullable().optional(),
+  cr: z.union([z.number(), z.string()]).nullable().optional(),
   /** Year / semester heading the subject sits under, as printed (null when not printed). */
   yearOrSemester: z.union([z.string(), z.number()]).nullable().optional(),
+  y: z.union([z.string(), z.number()]).nullable().optional(),
   /** Entry granted by credit transfer / advanced standing ("credited") or exemption ("exempt"). */
   entryStatus: z.string().nullable().optional(),
+  e: z.string().nullable().optional(),
 });
 
-export const subjectExtractLlmSchema = z.object({
-  subjects: z.array(subjectExtractLlmItemSchema),
+export const subjectExtractLlmItemSchema = subjectExtractLlmItemRawSchema.transform((row, ctx) => {
+  const name = (row.name ?? row.n ?? "").trim();
+  if (!name) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "name required" });
+    return z.NEVER;
+  }
+  return {
+    name,
+    code: row.code ?? row.c ?? null,
+    credits: row.credits ?? row.cr ?? null,
+    yearOrSemester: row.yearOrSemester ?? row.y ?? null,
+    entryStatus: row.entryStatus ?? row.e ?? null,
+  };
 });
+
+export const subjectExtractLlmSchema = z
+  .object({
+    subjects: z.array(subjectExtractLlmItemRawSchema).optional(),
+    /** Compact key for subjects. */
+    s: z.array(subjectExtractLlmItemRawSchema).optional(),
+  })
+  .transform((row, ctx) => {
+    const list = row.subjects ?? row.s ?? [];
+    const subjects = list.map((item) => subjectExtractLlmItemSchema.parse(item));
+    if (!Array.isArray(subjects)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "subjects required" });
+      return z.NEVER;
+    }
+    return { subjects };
+  });
 
 export type SubjectExtractLlm = z.infer<typeof subjectExtractLlmSchema>;
 
@@ -381,6 +416,10 @@ export type AnzscoCandidate = {
   subjectCatalog: RubricSubjectCatalogEntry[];
   /** Assessor notes from the qualification check (Step 1); empty when none. */
   qualificationNotes?: string[];
+  /** Related-field mismatch penalty (percentage points), when applied. */
+  fieldMismatchPenalty?: number;
+  /** e.g. "Field of study is Electrical, not Electronics". */
+  fieldMismatchReason?: string | null;
   /** True when the qualification check capped this occupation at conditional. */
   qualificationCapped?: boolean;
   /** "academic" (subject tiers) or "vocational_units" (unit codes). */
@@ -568,6 +607,11 @@ export type MaybeSuitableEntry = {
   label: "Maybe Suitable";
   /** ET's own matching % when it was scored (null when not scored). */
   originalConfidence: number | null;
+  /**
+   * Risk-formula own subject match (30/50/20 + splits). Precise display value for
+   * Step 3 dual line / Confidence; academic originalConfidence stays for family math.
+   */
+  ownSubjectMatchPct?: number | null;
   /** primary − (10 − 0.1 × (primary − 50)). */
   formulaConfidence: number;
   /** Higher of own and formula, capped below the primary. */
@@ -762,8 +806,8 @@ export type Gate1Qualification = {
   countedYears: number | null;
   /** Duration Gate 1 used (same as countedYears). */
   durationYears: number | null;
-  /** "default": Advanced Diploma with no duration found, configured default used. */
-  durationSource: "counted" | "none" | "default";
+  /** "manual": assessor entry; "default": Advanced Diploma fallback; "none": unavailable. */
+  durationSource: "manual" | "counted" | "none" | "default";
   /** How the count was made (or why it could not be). */
   durationMethod: string;
   /**
@@ -803,6 +847,22 @@ export type Gate1Decision = {
   engineering: EngineeringDecision | null;
   /** Set when a business degree sent the case to manual review (absent on older results). */
   businessDegree?: BusinessDegreeFlag | null;
+  /**
+   * Set when programme duration could not be determined confidently
+   * (reasonCode DURATION_UNCERTAIN). Stops automatic scoring.
+   */
+  durationUncertain?: DurationUncertainFlag | null;
+  /**
+   * Assessor sent the case to manual review because the programme duration
+   * could not be read (reasonCode DURATION_UNKNOWN). Same stop as a business
+   * degree: no automatic scoring.
+   */
+  durationUnknown?: DurationUnknownFlag | null;
+  /**
+   * Set when field of study is "Others" and othersRequiresManualReview is on
+   * (reasonCode FIELD_NOT_LISTED). Stops automatic scoring.
+   */
+  fieldNotListed?: FieldNotListedFlag | null;
   notes: string[];
 };
 

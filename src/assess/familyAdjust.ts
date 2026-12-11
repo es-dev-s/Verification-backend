@@ -79,9 +79,15 @@ export type FamilyInput = {
 export type FamilyAdjustOptions = {
   /**
    * Engineering Technologist's own matching % when it was scored but is not
-   * among the inputs (e.g. outside the top 3). Ignored when ET is an input.
+   * among the inputs (e.g. outside the top 3). Used when ET is not an input
+   * and {@link etPreciseOwnMatchPct} is unset.
    */
   etOwnConfidence?: number | null;
+  /**
+   * Risk-formula own subject match (unrounded). Preferred for the ET card
+   * max(own, formula) so the card is never below the dual-line own %.
+   */
+  etPreciseOwnMatchPct?: number | null;
   /** Title for the ET card (defaults to the families file name). */
   etTitle?: string;
   /** ET's own tier detail for the card (when ET was scored). */
@@ -181,12 +187,20 @@ export function adjustByFamily(
   if (etQualifies) {
     const etFam = familyOf(ENGINEERING_TECHNOLOGIST_CODE);
     const formula = etFormulaConfidence(primaryConfidence);
-    const ownRaw = etInput ? etInput.confidence : opts.etOwnConfidence;
-    const own = typeof ownRaw === "number" && Number.isFinite(ownRaw)
-      ? round1(clampPct(ownRaw))
-      : null;
+    const academicRaw = etInput ? etInput.confidence : opts.etOwnConfidence;
+    const academicOwn =
+      typeof academicRaw === "number" && Number.isFinite(academicRaw)
+        ? round1(clampPct(academicRaw))
+        : null;
+    const preciseRaw = opts.etPreciseOwnMatchPct;
+    const preciseOwn =
+      typeof preciseRaw === "number" && Number.isFinite(preciseRaw)
+        ? clampPct(preciseRaw)
+        : null;
+    // Prefer precise Risk own for max; do not round before comparing to formula.
+    const ownForMax = preciseOwn ?? academicOwn;
     // ET shares every family, so its own score is never penalised.
-    let adjusted = own != null ? Math.max(own, formula) : formula;
+    let adjusted = ownForMax != null ? Math.max(ownForMax, formula) : formula;
     let capped = false;
     if (adjusted >= primaryConfidence) {
       adjusted = capAt;
@@ -196,10 +210,11 @@ export function adjustByFamily(
       anzscoCode: ENGINEERING_TECHNOLOGIST_CODE,
       title: etInput?.title ?? opts.etTitle ?? etFam?.occupation ?? "Engineering Technologist",
       label: "Maybe Suitable",
-      originalConfidence: own,
+      originalConfidence: academicOwn ?? (preciseOwn != null ? round1(preciseOwn) : null),
+      ...(preciseOwn != null ? { ownSubjectMatchPct: preciseOwn } : {}),
       formulaConfidence: formula,
       adjustedConfidence: round1(adjusted),
-      source: own != null && own > formula ? "own_score" : "formula",
+      source: ownForMax != null && ownForMax > formula ? "own_score" : "formula",
       capped,
       inCandidates: Boolean(etInput),
       ...(opts.etTiers ? { tiers: opts.etTiers } : {}),
@@ -223,6 +238,31 @@ export function etQualifiesForPrimary(primaryCode: string, primaryConfidence: nu
     familyOf(primaryCode)?.skillLevel === 1 &&
     round1(clampPct(primaryConfidence)) > ET_THRESHOLD
   );
+}
+
+/**
+ * Card % = max(precise own subject match, family formula), capped below the primary.
+ * Use the Risk-formula own match (unrounded) so the card is never below its dual-line own %.
+ */
+export function applyPreciseOwnMatchToEtCard(
+  ms: MaybeSuitableEntry,
+  ownSubjectMatchPct: number,
+  primaryConfidence: number,
+): void {
+  const own = clampPct(ownSubjectMatchPct);
+  ms.ownSubjectMatchPct = own;
+  const formula = ms.formulaConfidence;
+  const primary = round1(clampPct(primaryConfidence));
+  const capAt = Math.max(0, primary - 1);
+  let adjusted = Math.max(own, formula);
+  let capped = false;
+  if (adjusted >= primary) {
+    adjusted = capAt;
+    capped = true;
+  }
+  ms.adjustedConfidence = round1(adjusted);
+  ms.source = own > formula ? "own_score" : "formula";
+  ms.capped = capped;
 }
 
 /** Fields needed to rank / pick the primary. */
@@ -305,12 +345,14 @@ export function pickPrimary<T extends RankedCandidate>(
 
 /**
  * Family adjustment for an assessment result's candidates (top-N as shown in
- * Step 4). `etOwnConfidence`: ET's matching % when scored outside the top-N.
+ * Step 4). `etOwnConfidence`: academic matching % when ET was scored outside
+ * the top-N. `etPreciseOwnMatchPct`: Risk-formula own match for the card max.
  */
 export function familyAdjustmentForResult(
   result: Pick<AssessmentResult, "candidates" | "assessorSelected">,
   etOwnConfidence?: number | null,
   etTiers?: EtTierDetail | null,
+  etPreciseOwnMatchPct?: number | null,
 ): FamilyAdjustment | undefined {
   const candidates = result.candidates ?? [];
   const primary = pickPrimary(candidates, result.assessorSelected?.anzscoCode);
@@ -323,6 +365,6 @@ export function familyAdjustmentForResult(
   return adjustByFamily(
     toInput(primary),
     candidates.filter((c) => c !== primary).map(toInput),
-    { etOwnConfidence, etTiers },
+    { etOwnConfidence, etTiers, etPreciseOwnMatchPct },
   );
 }

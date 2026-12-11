@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   decideExtractStep,
+  isMissingFastExtractRoute,
   shouldStartFastExtract,
   shouldStartOcrExtract,
 } from "./extractRoute.js";
@@ -28,6 +29,12 @@ describe("extract route", () => {
     assert.equal(shouldStartOcrExtract("DONE"), false);
     assert.equal(shouldStartFastExtract("QUEUED"), true);
     assert.equal(shouldStartOcrExtract("EXTRACTING"), true);
+  });
+
+  it("treats Extractor HTTP 404 as a missing fast route", () => {
+    assert.equal(isMissingFastExtractRoute("Extractor HTTP 404"), true);
+    assert.equal(isMissingFastExtractRoute("Extractor HTTP 503"), false);
+    assert.equal(isMissingFastExtractRoute("Extraction timed out"), false);
   });
 
   it("a text file is finished without waiting for an OCR slot", async () => {

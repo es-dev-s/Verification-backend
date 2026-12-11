@@ -179,7 +179,7 @@ describe("scoreAssessment / assessExtractedSubjects", () => {
     assert.equal(scored.coreMatched, baseline.coreMatched);
   });
 
-  it("CV boost raises conditional confidence to high", () => {
+  it("CV boost raises score; Confidence band follows final score (Bug D)", () => {
     // Build a conditional case: enough for conditional but not verified_no_risk
     // Tier1: 4–5 no_risk, Tier2: 4–5 medium → conditional
     const conditionalSubjects: ExtractedSubjectRow[] = [
@@ -201,9 +201,18 @@ describe("scoreAssessment / assessExtractedSubjects", () => {
       workExperienceBoost: true,
       occupationId: "chemical-engineer",
     });
+    // +4 related-work boost raises the numeric score; labels come from that score
+    // (no separate "conditional → high" upgrade that could disagree with %).
+    assert.ok(
+      (boosted.confidenceScore ?? 0) >= (noBoost.confidenceScore ?? 0),
+      "boost must not lower the score",
+    );
     if (noBoost.recommended && noBoost.determination === "conditional") {
       assert.equal(noBoost.confidence, "medium");
-      assert.equal(boosted.confidence, "high");
+      // Band may stay medium if still <78 after +4; never worse than no-boost.
+      const rank = (c: string | null | undefined) =>
+        c === "high" ? 3 : c === "medium" ? 2 : c === "low" ? 1 : 0;
+      assert.ok(rank(boosted.confidence) >= rank(noBoost.confidence));
     } else {
       // If thresholds land differently, at least boost must not worsen
       assert.ok(boosted.recommended === noBoost.recommended);

@@ -16,6 +16,7 @@ import { prisma } from "../lib/prisma.js";
 import {
   AWARD_LEVEL_FIELD,
   FIELD_OF_STUDY_FIELD,
+  FIELD_OF_STUDY_ID_FIELD,
   awardLabel,
   fieldOfStudyFromTitle,
   parseAwardLevel,
@@ -26,10 +27,29 @@ import {
   dedupeSubjects,
   degreeLevelToQualification,
   extractSubjectsDetailed,
+  failedPagesOf,
   hashAssessmentInput,
   hashSubjectInput,
+  pagesFailedWarning,
+  type SubjectExtractResult,
   type TranscriptSource,
 } from "./extractSubjects.js";
+import {
+  getCachedTranscriptRead,
+  putCachedTranscriptRead,
+  subjectsFromCache,
+  subjectsToCache,
+  transcriptFileCacheKey,
+  TRANSCRIPT_PARSER_VERSION,
+} from "./transcriptReadCache.js";
+import {
+  buildReadMeta,
+  educationMetasFrom,
+  saveReadMeta,
+  savedReadMetaFrom,
+  withLevelDurations,
+  type ReadMeta,
+} from "./readMeta.js";
 import {
   combineResultCards,
   certificateReadsAsTranscript,
@@ -39,6 +59,7 @@ import {
 } from "./resultCard.js";
 import { awardLevelOf, rowsFor } from "./gate1.js";
 import { businessKeyword } from "./businessDegree.js";
+import { resolveStudyField, studyFieldPlainText } from "./fieldOfStudyList.js";
 import { titleNamesEngineering } from "./route.js";
 import {
   lateralEntryView,
@@ -101,6 +122,8 @@ type TranscriptDoc = {
   text: string | null;
   degreeLevel: string | null;
   createdAt: Date;
+  /** SHA-256 of the uploaded file bytes. Same file → same read cache. */
+  sha256?: string | null;
 };
 
 type QualificationRow = {
@@ -274,7 +297,12 @@ export function lateralEntryForCase(input: {
 
 export function subjectHashOf(transcripts: TranscriptDoc[]): string {
   return hashSubjectInput(
-    transcripts.map((t) => ({ id: t.id, text: t.text ?? "", degreeLevel: t.degreeLevel })),
+    transcripts.map((t) => ({
+      id: t.id,
+      text: t.text ?? "",
+      degreeLevel: t.degreeLevel,
+      sha256: t.sha256 ?? null,
+    })),
   );
 }
 
@@ -339,8 +367,6 @@ export async function syncResultCardQualifications<
         degreeLevel: "diploma",
         degreeTitle: combined.title,
         institution: board,
-        durationYears: combined.years,
-        durationCalculated: true,
         completionYear: combined.completionYear,
       },
     });
@@ -350,8 +376,6 @@ export async function syncResultCardQualifications<
   const data: {
     degreeTitle?: string;
     completionYear?: number;
-    durationYears?: number;
-    durationCalculated?: boolean;
     institution?: string;
   } = {};
   if (shouldReplaceResultCardTitle(qual.degreeTitle, combined.title)) data.degreeTitle = combined.title;
@@ -362,10 +386,7 @@ export async function syncResultCardQualifications<
   ) {
     data.completionYear = combined.completionYear;
   }
-  if (qual.durationYears == null || qual.durationYears < combined.years) {
-    data.durationYears = combined.years;
-    data.durationCalculated = true;
-  }
+  // Duration is not written here: detectProgrammeDuration (via countDuration) is its only source.
   if (!qual.institution && board) data.institution = board;
   if (!Object.keys(data).length) return;
   await prisma.qualification.update({ where: { id: qual.id }, data });
@@ -419,7 +440,24 @@ export function qualificationInfosFor(
   return qualifications.map((q) => {
     const raw = String(q.degreeLevel);
     const overrides = overridesFor(fieldSources, raw);
-    const fieldOfStudy = fieldValue(fieldSources, FIELD_OF_STUDY_FIELD, raw)?.finalValue?.trim() || null;
+    const fieldRow = fieldValue(fieldSources, FIELD_OF_STUDY_FIELD, raw);
+    const idRow = fieldValue(fieldSources, FIELD_OF_STUDY_ID_FIELD, raw);
+    // Effective value = assessor final when set, else transcript suggestion.
+    // finalValue null only drives the UI "please confirm" hint; Gate 1,
+    // Verify details, ranking, and mismatch penalty all use this effective value.
+    const studyText =
+      fieldRow?.finalValue?.trim() || fieldRow?.extractedValue?.trim() || null;
+    const studyId =
+      idRow?.finalValue?.trim() || idRow?.extractedValue?.trim() || null;
+    const resolved =
+      studyText || studyId
+        ? resolveStudyField({ fieldOfStudyId: studyId, fieldOfStudy: studyText })
+        : { id: null as string | null, def: null, migrated: false };
+    const fieldOfStudyId = resolved.id;
+    const fieldOfStudy =
+      fieldOfStudyId === "others"
+        ? studyText
+        : studyFieldPlainText(fieldOfStudyId, studyText) ?? studyText;
     const awardOverride = parseAwardLevel(fieldValue(fieldSources, AWARD_LEVEL_FIELD, raw)?.finalValue);
     const texts = transcripts
       .filter((t) => t.degreeLevel === raw || (!t.degreeLevel && qualifications.length === 1))
@@ -433,12 +471,25 @@ export function qualificationInfosFor(
       completionYear: q.completionYear ?? parseCompletionYear(...texts),
       texts,
       ...(fieldOfStudy ? { fieldOfStudy } : {}),
+      ...(fieldOfStudyId ? { fieldOfStudyId } : {}),
       ...(awardOverride ? { awardOverride } : {}),
       ...(overrides.countedYears != null ? { countedYearsOverride: overrides.countedYears } : {}),
       ...(overrides.creditTotal != null ? { creditTotalOverride: overrides.creditTotal } : {}),
       ...(overrides.engineeringShare != null ? { engineeringShareOverride: overrides.engineeringShare } : {}),
     };
   });
+}
+
+/** Field id that changes the gate key (skip when the title already names it). */
+function gateFieldOfStudyId(q: QualificationInfo): string | null {
+  const id = q.fieldOfStudyId?.trim() || null;
+  if (!id) return null;
+  if (id === "others" || id === "business") return id;
+  const title = (q.title ?? "").toLowerCase();
+  if (q.fieldOfStudy && title.includes(q.fieldOfStudy.toLowerCase())) return null;
+  const label = studyFieldPlainText(id, q.fieldOfStudy);
+  if (label && title.includes(label.toLowerCase())) return null;
+  return id;
 }
 
 /** Assessor values that change the gate (part of the scoring cache key when set). */
@@ -451,6 +502,7 @@ export function gateOverridesOf(infos: readonly QualificationInfo[]) {
         q.fieldOfStudy && !(q.title ?? "").toLowerCase().includes(q.fieldOfStudy.toLowerCase())
           ? q.fieldOfStudy
           : null,
+      fieldOfStudyId: gateFieldOfStudyId(q),
       awardOverride: q.awardOverride ?? null,
       countedYearsOverride: q.countedYearsOverride ?? null,
       engineeringShareOverride: q.engineeringShareOverride ?? null,
@@ -460,6 +512,7 @@ export function gateOverridesOf(infos: readonly QualificationInfo[]) {
     .filter(
       (p) =>
         p.fieldOfStudy != null ||
+        p.fieldOfStudyId != null ||
         p.awardOverride != null ||
         p.countedYearsOverride != null ||
         p.engineeringShareOverride != null ||
@@ -517,13 +570,16 @@ export function partialFromSaved(
   if (!savedHash?.startsWith(PARTIAL_HASH_PREFIX)) return null;
   try {
     const v = JSON.parse(finalValue ?? "") as Partial<ExtractionPartial>;
+    const pages = Array.isArray(v.pages) ? v.pages.filter((n) => typeof n === "number") : [];
+    // Older reads saved a short subject count as partial with no pages: not a page failure.
+    if (!pages.length) return null;
     return {
       failedChunks: typeof v.failedChunks === "number" ? v.failedChunks : 1,
-      pages: Array.isArray(v.pages) ? v.pages.filter((n) => typeof n === "number") : [],
+      pages: [...new Set(pages)].sort((a, b) => a - b),
       reasons: Array.isArray(v.reasons) ? v.reasons.map(String) : [],
     };
   } catch {
-    return { failedChunks: 1, pages: [], reasons: [] };
+    return null;
   }
 }
 
@@ -548,9 +604,6 @@ export function savedSubjectsAreCurrent(input: {
 /** Saved-hash marker for a partial read: never equals a real subject hash. */
 export const PARTIAL_HASH_PREFIX = "partial:";
 
-/** One clean line for the UI when some transcript pages could not be read. */
-export const PARTIAL_READ_WARNING = "Some pages couldn't be read.";
-
 export function partialReportOf(
   failed: Array<{ pages: number[]; reason: string }>,
 ): ExtractionPartial {
@@ -561,11 +614,26 @@ export function partialReportOf(
   };
 }
 
+/**
+ * Partial record of one subject read: only pages that failed after retries.
+ * Undefined when every page was read (a short subject count is not partial).
+ */
+export function partialFromRead(
+  read: Pick<SubjectExtractResult, "partial" | "failedChunks" | "pageSuccess">,
+): ExtractionPartial | undefined {
+  if (!read.partial) return undefined;
+  const report = partialReportOf(read.failedChunks);
+  const pages = read.pageSuccess?.length ? failedPagesOf(read.pageSuccess) : report.pages;
+  return pages.length ? { ...report, pages } : undefined;
+}
+
 export type ResolvedSubjects = {
   rows: ExtractedSubjectRow[];
   extraction: ExtractionReport;
   /** False when this run produced no usable fresh subjects (do not cache). */
   cacheable: boolean;
+  /** Subjects came from the file-hash transcript read cache. */
+  cacheHit?: boolean;
 };
 
 /**
@@ -607,12 +675,15 @@ export async function resolveSubjects(input: {
   let rows: ExtractedSubjectRow[];
   let extraction: ExtractionReport;
   let cacheable = true;
+  let cacheHit = false;
   if ((!input.force || input.savedOnly) && current) {
     rows = persistedRows;
     extraction = { subjectHash, source: "persisted" };
+    cacheHit = true;
   } else if (input.savedOnly) {
     if (!persistedRows.length) return null;
     rows = persistedRows;
+    cacheHit = true;
     const savedPartial = input.savedHash?.startsWith(PARTIAL_HASH_PREFIX)
       ? await readSavedExtractionPartial(caseId)
       : null;
@@ -640,7 +711,15 @@ export async function resolveSubjects(input: {
     let fresh = parsed.rows;
     let partial: ExtractionReport["partial"];
     partial = undefined;
-    if (input.useLlm && llmTranscripts.length) {
+    const fileKey = transcriptFileCacheKey(transcripts);
+    const cachedRead = fileKey ? getCachedTranscriptRead(fileKey) : null;
+    if (cachedRead) {
+      cacheHit = true;
+      console.info(
+        `[transcript-read] cache hit sha256=${fileKey} parser=${TRANSCRIPT_PARSER_VERSION} subjects=${cachedRead.subjectCount}`,
+      );
+      fresh = dedupeSubjects(subjectsFromCache(cachedRead.subjects, transcripts));
+    } else if (input.useLlm && llmTranscripts.length) {
       const sources: TranscriptSource[] = llmTranscripts.map((t) => ({
         documentId: t.id,
         text: t.text!,
@@ -648,7 +727,7 @@ export async function resolveSubjects(input: {
       }));
       const read = await (input.extract ?? extractSubjectsDetailed)(sources, { deadlineMs: input.deadlineMs });
       fresh = dedupeSubjects([...parsed.rows, ...read.rows]);
-      partial = read.partial ? partialReportOf(read.failedChunks) : undefined;
+      partial = partialFromRead(read);
     } else {
       fresh = dedupeSubjects(parsed.rows);
     }
@@ -671,10 +750,29 @@ export async function resolveSubjects(input: {
       await saveSubjectHash(caseId, `${PARTIAL_HASH_PREFIX}${subjectHash}`, partial);
       cacheable = false;
     } else {
-      extraction = { subjectHash, source: "llm" };
+      extraction = { subjectHash, source: cachedRead ? "persisted" : "llm" };
       await persistExtractedSubjects(caseId, rows, transcripts);
       if (rows.length) await saveSubjectHash(caseId, subjectHash);
       else cacheable = false;
+      // Successful model read only. Partials, empty reads, and heuristic
+      // fallbacks are not stored, so the next Read tries again.
+      if (!cachedRead && fileKey && rows.length) {
+        const counted = countDuration(rows, {
+          texts: transcripts.map((t) => t.text).filter((t): t is string => !!t),
+        });
+        console.info(
+          `[duration-trace] step=cache case=${caseId} sha256=${fileKey} years=${counted.countedYears ?? "none"} source=${JSON.stringify(counted.method)}${counted.conflict ? " conflict" : ""}`,
+        );
+        putCachedTranscriptRead({
+          parserVersion: TRANSCRIPT_PARSER_VERSION,
+          fileSha256: fileKey,
+          durationYears: counted.countedYears,
+          durationSource: counted.countedYears != null ? counted.method : "none",
+          subjectCount: rows.length,
+          finalYearProject: findFinalProject(rows, counted.finalYear)?.title ?? null,
+          subjects: subjectsToCache(rows, transcripts),
+        });
+      }
     }
     }
   } else if (persistedRows.length) {
@@ -695,7 +793,7 @@ export async function resolveSubjects(input: {
     ),
     transcripts,
   ).map(withTermIndex);
-  return { rows, extraction, cacheable };
+  return { rows, extraction, cacheable, cacheHit };
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +809,8 @@ export type DurationCheckStatus =
   | "credits"
   /** Advanced Diploma with no duration found: the configured default (Gate 1 uses it too). */
   | "default"
+  /** Header duration and term headings disagree: manual review (DURATION_CONFLICT) unless entered. */
+  | "conflict"
   /** Nothing counted or entered: the case goes to manual review. */
   | "missing";
 
@@ -733,6 +833,8 @@ export type QualificationTranscriptSummary = {
   degreeLevel: string;
   title: string | null;
   fieldOfStudy: string | null;
+  /** Shared list id when confirmed / migrated; null when unset. */
+  fieldOfStudyId?: string | null;
   /** Same rule as the assessment line "title names engineering". */
   titleNamesEngineering: boolean;
   award: Gate1AwardLevel;
@@ -757,6 +859,14 @@ export type QualificationTranscriptSummary = {
     creditTotal: number | null;
     finalProject: TranscriptFinalProject | null;
     engineeringShare: number | null;
+    /** Header vs term headings disagreement (no years counted). */
+    conflict: {
+      message: string;
+      headerYears: number;
+      blockYears: number;
+      blockUnit: string;
+      blockMax: number;
+    } | null;
   };
   overrides: TranscriptOverrides;
   effective: {
@@ -796,6 +906,8 @@ export type TranscriptDataSummary = {
    * are incomplete and will be read again); null otherwise.
    */
   readWarning: string | null;
+  /** How the last transcript read ran (parser, build, sources, duration evidence, cache). */
+  readMeta: ReadMeta | null;
   qualifications: QualificationTranscriptSummary[];
   /** Lateral-entry check for the bachelor (null when there is no bachelor). */
   lateralEntry: LateralEntryView | null;
@@ -803,8 +915,6 @@ export type TranscriptDataSummary = {
 
 const PROJECT_RE = /\b(?:project|thesis|capstone|dissertation)\b/i;
 const MAJOR_PROJECT_RE = /\b(?:final|major|capstone|thesis|dissertation|honours)\b/i;
-const TERMS_PER_YEAR: Partial<Record<TermUnit, number>> = { semester: 2, trimester: 3, quarter: 4 };
-
 function yearOf(t: TermInfo): number | null {
   return t.unit === "calendar" ? t.academicYear : t.yearOfStudy;
 }
@@ -846,13 +956,23 @@ function durationCheckFor(
   basis: QualificationTranscriptSummary["basis"],
   counted: number | null,
   creditConversion: string | null,
+  method: string | null,
+  confidence: "high" | "medium" | "low" | null,
+  conflict: string | null = null,
 ): QualificationTranscriptSummary["durationCheck"] {
+  if (conflict && basis !== "manual") {
+    return {
+      status: "conflict",
+      ok: false,
+      message: `${conflict}. Enter the programme length here, or send the case to manual review.`,
+    };
+  }
   if (counted == null || basis === "none") {
+    const detail = method?.trim() ? ` (${method.trim()})` : "";
     return {
       status: "missing",
       ok: false,
-      message:
-        "The duration could not be counted from the transcript. Enter it here or in Transcript data, otherwise the case goes to manual review.",
+      message: `Duration couldn't be determined – manual review${detail}. Enter the programme length here, otherwise automatic scoring stays blocked.`,
     };
   }
   if (basis === "manual") {
@@ -864,7 +984,9 @@ function durationCheckFor(
   if (creditConversion) {
     return { status: "credits", ok: true, message: creditConversion };
   }
-  return { status: "transcript", ok: true, message: `${fmtYears(counted)}, counted from the transcript.` };
+  const how = method?.trim() ? method.trim() : "counted from the transcript";
+  const conf = confidence ? ` · ${confidence} confidence` : "";
+  return { status: "transcript", ok: true, message: `${fmtYears(counted)}, ${how}${conf}.` };
 }
 
 /** Per-qualification summary (pure; rows must carry document levels). */
@@ -885,7 +1007,6 @@ export function buildQualificationSummaries(
     });
     const reliable = isReliableCount(count);
     const countedAuto = reliable ? count.countedYears : null;
-    const tpy = count.unit ? TERMS_PER_YEAR[count.unit] : undefined;
     const project = findFinalProject(levelRows, count.finalYear);
     const share = levelRows.length
       ? decideEngineering({ qualifications: [q], rows: levelRows }).subjectShare
@@ -895,7 +1016,7 @@ export function buildQualificationSummaries(
     const entered = overrides.countedYears ?? q.countedYearsOverride ?? null;
     // Advanced Diploma with no duration at all: the Gate 1 default (gate1.ts).
     const defaultYears =
-      entered == null && countedAuto == null && award === "advanced_diploma"
+      entered == null && countedAuto == null && !count.conflict && award === "advanced_diploma"
         ? evidenceConfig.gate.advancedDiplomaDefaultYears
         : null;
     const counted = entered ?? countedAuto ?? defaultYears;
@@ -926,6 +1047,7 @@ export function buildQualificationSummaries(
       degreeLevel: raw,
       title: q.title,
       fieldOfStudy,
+      fieldOfStudyId: q.fieldOfStudyId ?? null,
       titleNamesEngineering: titleNamesEngineering(q.title, fieldOfStudy),
       award,
       awardLabel: awardLabel(award),
@@ -935,7 +1057,11 @@ export function buildQualificationSummaries(
       subjectCount: listedSubjectCount(levelRows),
       transcript: {
         countedYears: countedAuto,
-        terms: countedAuto != null && tpy ? Math.round(countedAuto * tpy) : null,
+        // Highest term number printed (8 for Semester 1–8), not years × terms-per-year.
+        terms:
+          countedAuto != null && count.source === "terms" && count.span && count.span.unit !== "year"
+            ? count.span.last
+            : null,
         unit: count.unit,
         confidence: count.confidence,
         reliable,
@@ -945,6 +1071,15 @@ export function buildQualificationSummaries(
         creditTotal: count.creditTotal,
         finalProject: project,
         engineeringShare: share,
+        conflict: count.conflict
+          ? {
+              message: count.conflict.message,
+              headerYears: count.conflict.headerYears,
+              blockYears: count.conflict.blockYears,
+              blockUnit: count.conflict.blockUnit,
+              blockMax: count.conflict.blockMax,
+            }
+          : null,
       },
       overrides,
       effective: {
@@ -957,7 +1092,14 @@ export function buildQualificationSummaries(
       basisLabel,
       creditConversion,
       showEngineeringShare: award !== "certificate",
-      durationCheck: durationCheckFor(basis, counted, creditConversion),
+      durationCheck: durationCheckFor(
+        basis,
+        counted,
+        creditConversion,
+        count.method,
+        count.confidence,
+        count.conflict?.message ?? null,
+      ),
     };
   });
 }
@@ -1004,6 +1146,8 @@ export async function getTranscriptData(
   let source: ExtractionReport["source"] | null = null;
   let message: string | null = null;
   let rows: ExtractedSubjectRow[] = [];
+  let readMeta: ReadMeta | null = savedReadMetaFrom(row.fieldSources);
+  let freshReadMeta: ReadMeta | null = null;
 
   if (opts.mode === "extract") {
     if (!transcripts.length && !persistedRows.length) {
@@ -1030,6 +1174,12 @@ export async function getTranscriptData(
         if (!rows.length) message = "No subjects were found in the transcript. Enter the values manually or re-read.";
       }
       row = (await loadCase(caseId)) ?? row;
+      freshReadMeta = buildReadMeta({
+        transcripts,
+        education: educationMetasFrom(row.fieldSources),
+        pagesFailed: resolved?.extraction.partial?.pages ?? [],
+        cacheHit: resolved?.cacheHit ?? false,
+      });
     }
   } else {
     rows = applyDocumentLevels(
@@ -1041,7 +1191,6 @@ export async function getTranscriptData(
   }
 
   const savedNow = await readSavedSubjectHash(caseId);
-  const readWarning = savedNow?.startsWith(PARTIAL_HASH_PREFIX) ? PARTIAL_READ_WARNING : null;
   const subjectsCurrent = savedSubjectsAreCurrent({
     persistedCount: row.extractedSubjects.length,
     subjectHash,
@@ -1063,6 +1212,38 @@ export async function getTranscriptData(
     !selected.size || selected.has("bachelor")
       ? lateralEntryForCase({ infos, rows, fieldSources: row.fieldSources, documents: row.documents })
       : null;
+  for (const q of qualifications) {
+    console.info(
+      `[duration-trace] step=${opts.mode === "extract" ? "read-route" : "api-read"} case=${caseId} level=${q.degreeLevel} detected=${q.transcript.countedYears ?? "none"} source=${JSON.stringify(q.transcript.method)} shown=${q.effective.countedYears ?? "none"} basis=${q.basis} status=${q.durationCheck.status}`,
+    );
+  }
+  const levelDurations = qualifications.map((q) => ({
+    degreeLevel: q.degreeLevel,
+    years: q.transcript.countedYears,
+    source: q.transcript.countedYears != null ? q.transcript.method : null,
+    conflict: q.transcript.conflict?.message ?? null,
+  }));
+  if (freshReadMeta) {
+    readMeta = withLevelDurations(freshReadMeta, levelDurations);
+    await saveReadMeta(caseId, readMeta).catch((err) =>
+      console.warn(
+        `[transcript-read] case=${caseId} read meta not saved: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
+  } else if (!readMeta && (transcripts.length || persistedRows.length)) {
+    // No read record saved yet (e.g. Verify details opened straight after a duration
+    // conflict): describe the current parser and durations so the footer still shows.
+    // Not saved — only a real read writes the record.
+    readMeta = withLevelDurations(
+      buildReadMeta({
+        transcripts,
+        education: educationMetasFrom(row.fieldSources),
+        pagesFailed: (await readSavedExtractionPartial(caseId))?.pages ?? [],
+        cacheHit: true,
+      }),
+      levelDurations,
+    );
+  }
   return {
     transcriptCount: transcripts.length,
     subjectCount: listedSubjectCount(rows),
@@ -1070,7 +1251,9 @@ export async function getTranscriptData(
     source,
     durationOk: qualifications.every((q) => q.durationCheck.ok),
     message,
-    readWarning,
+    // Only readMeta.pagesFailed (pages still unread after the retry) drives the warning.
+    readWarning: pagesFailedWarning(readMeta?.pagesFailed),
+    readMeta,
     qualifications,
     lateralEntry,
   };

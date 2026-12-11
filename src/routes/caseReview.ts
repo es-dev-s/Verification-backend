@@ -4,6 +4,7 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { FIELD_OF_STUDY_FIELD } from "../assess/awardDetails.js";
 import { caseBusinessDegree } from "../assess/businessDegree.js";
+import { durationUnknownOfResult } from "../assess/durationUncertain.js";
 
 /**
  * Step 6 — manual approve / reject decision for a case (the case is the client).
@@ -71,12 +72,17 @@ export const caseReviewRoutes: FastifyPluginAsync = async (app) => {
     });
     if (!caseRow) return reply.code(404).send({ error: "Case not found" });
     const businessDegree = await businessDegreeForCase(caseId);
+    const assessed = await prisma.assessment.findUnique({
+      where: { caseId },
+      select: { resultJson: true },
+    });
+    const durationUnknown = durationUnknownOfResult(assessed?.resultJson);
     try {
       const review = await prisma.caseReview.findUnique({
         where: { caseId },
         select: reviewSelect,
       });
-      return { review, businessDegree };
+      return { review, businessDegree, durationUnknown };
     } catch (err) {
       return sendStorageError(reply, err);
     }

@@ -13,7 +13,11 @@ import {
   type OccupationWorkJudgement,
 } from "./experienceBoost.js";
 import { buildExplanationFallback, writeExplanation } from "./explain.js";
-import { hashAssessmentInput, hashScoringInput } from "./extractSubjects.js";
+import {
+  hashAssessmentInput,
+  hashScoringInput,
+  normalizeExtractedSubjects,
+} from "./extractSubjects.js";
 import {
   flattenRubricSubjects,
   listVocationalOccupations,
@@ -37,6 +41,7 @@ import {
 import { routeQualifications, type RoutingDecision } from "./route.js";
 import { evidenceConfigFingerprint } from "./evidenceConfig.js";
 import {
+  applyPreciseOwnMatchToEtCard,
   ENGINEERING_TECHNOLOGIST_CODE,
   familyAdjustmentForResult,
   matchedBackfill,
@@ -48,6 +53,7 @@ import { evaluateGate1, gateIsOpen, openTracks, TRACK_LABELS, trackForAnzsco } f
 import { businessKeyword } from "./businessDegree.js";
 import {
   applyFieldMatchPenalty,
+  applyFieldMismatchPenalty,
   etOfferedForQualifications,
   FIELD_MATCH_PENALTY_PP,
   keepAssociateOccupation,
@@ -73,6 +79,8 @@ import {
 } from "./qualificationYear.js";
 import { blendSparseHistory, historicalStatsForAnzsco } from "../risk/historical.js";
 import { withSimilarCases } from "../risk/similarCases.js";
+import { ownSubjectMatchPctForOccupation } from "../risk/scoreRisk.js";
+import { applyLabelsFromFinalScore, labelsFromFinalScore } from "./scoreLabels.js";
 import { applyTextPeriods, preferFinalYearGate, withTermIndex } from "./qualificationEvidence.js";
 import {
   hasLateralState,
@@ -156,6 +164,8 @@ export type AssessCaseOpts = {
   subjectsOnly?: boolean;
   /** Re-score even when the cached result matches (no re-extraction). */
   rescore?: boolean;
+  /** Verify details: "Send to manual review" when programme duration is unknown. */
+  durationManualReview?: boolean;
 };
 
 /** Which transcript rows were scored for an occupation. */
@@ -181,6 +191,8 @@ export type ScoredOccupation = {
   track?: Gate1TrackId;
   /** Priority of that track (1 = assess first); undefined for targeted runs. */
   trackPriority?: number;
+  /** Degree-field occupation match; used only to break displayed-score ties. */
+  degreeTitleMatch?: boolean;
   /** Unit-code detail (vocational occupations only). */
   vocational?: VocationalAssessmentDetail | null;
   /** Re-score a vocational occupation (work-experience boost on / off). */
@@ -211,8 +223,14 @@ export type ScoringContext = {
   qualifications?: QualificationInfo[];
   /** Raw transcript texts (unit-code scan for vocational occupations). */
   transcriptTexts?: string[];
-  /** Score only this occupation id or ANZSCO (tests / dev; bypasses the Gate 1 track filter). */
+  /** Score only this occupation id or ANZSCO (tests / Check panel; bypasses the Gate 1 track filter). */
   occupationId?: string;
+  /**
+   * Score every PE / ET / Associate occupation (degree-field filters still apply).
+   * Used when Gate 1 is manual_review and the assessor unlocks scoring — selection
+   * must not change which occupations get a % or what that % is.
+   */
+  scoreAllTracks?: boolean;
   /** Step 2 checkbox: assessor confirmed an engineering-titled degree. */
   engineeringTitledDegree?: boolean | null;
   /** Lateral-entry check decided (Route 2 / 3): Gate 1 skips its bridging / credit flags. */
@@ -221,8 +239,10 @@ export type ScoringContext = {
   lateralEntryConfirmed?: boolean;
   /** Lateral entry Route 3: earlier-study rows (degree path only, Foundational only). */
   priorStudyRows?: ExtractedSubjectRow[];
-  /** Continue with this ANZSCO after a check (lock even when Gate 1 is open). */
+  /** Continue with this ANZSCO after a check (highlight only; scores stay full-list). */
   userSelectedContinue?: boolean;
+  /** Verify details: send an unreadable programme duration to manual review. */
+  durationManualReview?: boolean;
 };
 
 /**
@@ -318,9 +338,9 @@ export async function assessCase(
     engineeringTitledDegree: caseRow.engineeringTitledDegree,
     // Only when set, so cases without assessor values keep their cache key.
     ...(gateOverrides ? { gateOverrides } : {}),
-    ...(manualSelection
-      ? { manualOccupation: manualSelection.occupationId, manualSource: manualSelection.source ?? "assessor" }
-      : {}),
+    // Selection is highlight-only (Issue 5): omit from the score cache key so
+    // Continue / assessor pick never forces a rescore or changes %.
+
     // lateralGate: bumped when the Gate 1 lateral-entry rules change, so saved
     // lateral cases re-score once (other cases keep their cache key).
     ...(hasLateralState(lateralState) ? { lateralEntry: lateralHashOf(lateralState), lateralGate: 3 } : {}),
@@ -390,8 +410,17 @@ export async function assessCase(
     });
     // Results saved before the family rules: derive them from the saved candidates.
     if ((backfilled || !cached.familyAdjustment) && cached.candidates?.length) {
-      cached.familyAdjustment = familyAdjustmentForResult(cached);
+      cached.familyAdjustment = familyAdjustmentForResult({
+        ...cached,
+        assessorSelected: undefined,
+      });
     }
+    // Old caches: re-apply precise ET card score, then sync onto the occupation before any sort.
+    if (cached.familyAdjustment?.maybeSuitable) {
+      enrichEtOwnSubjectMatchPct(cached, qualificationInfos);
+      syncEtFinalScoreToOccupation(cached);
+    }
+    sortCandidatesByDisplayedScore(cached);
     // Deterministic, so derived on load for results saved before it existed.
     if (cached.specialisation === undefined || (cached.specialisation && cached.specialisation.version !== SPECIALISATION_VERSION)) {
       cached.specialisation = specialisationFor(cached, cachedRows, caseRow, cvText, qualificationInfos);
@@ -478,11 +507,18 @@ export async function assessCase(
       lateralEntryConfirmed: lateralEntryConfirmed(lateral),
       priorStudyRows,
       userSelectedContinue: manualSelection?.source === "user",
+      durationManualReview: opts?.durationManualReview,
     },
     manualSelection,
   );
-  if (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected) {
-    // Not eligible / manual review: nothing is scored, the reason is the explanation.
+  // Uncertain duration blocks all scoring (including assessor-picked ANZSCO)
+  // until a duration is entered (Gate 1 then uses durationSource "manual").
+  // DURATION_UNKNOWN is the same stop, chosen from Verify details.
+  if (
+    gate.durationUncertain ||
+    gate.durationUnknown ||
+    (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected)
+  ) {
     const blocked = gateBlockedResult(gate, extracted, extraction);
     blocked.lateralEntry = lateral;
     await saveAssessment(caseId, blocked, cacheable ? inputHash : "");
@@ -539,12 +575,13 @@ export async function assessCase(
     return emptyNoMatch("No academic ANZSCO rubrics available to assess.");
   }
   // ET moved to Maybe Suitable: keep primary + (N − 1) matched alternatives.
+  // Selection never drives family primary / ET slots (Issue 5) — natural rank only.
   const fills = matchedBackfill(
     top.map(rankedView),
     [...shortlist, ...scoredAll],
     assessConfig.maxCandidates,
     rankedView,
-    assessorSelected?.anzscoCode,
+    null,
   );
   // A backfilled card gets the same work-experience judgement and boost as the
   // shortlist (judged above; one from outside the shortlist is judged now).
@@ -625,12 +662,17 @@ export async function assessCase(
     degreeField,
   };
   withQualificationYear(result, qualificationInfos);
+  // Family % uses the natural primary only — never the selected/Continue occupation.
+  // Precise Risk own is applied at source so ET card/candidate share one final score.
   result.familyAdjustment = familyAdjustmentForResult(
-    result,
+    { ...result, assessorSelected: undefined },
     etOwnScore(shortlist, scoredAll),
     etTiersOf(shortlist, scoredAll),
+    etPreciseOwnMatchPct(result, qualificationInfos),
   );
-  if (!opts?.occupationId && !assessorSelected) {
+  syncEtFinalScoreToOccupation(result);
+  sortCandidatesByDisplayedScore(result);
+  if (!opts?.occupationId) {
     const fallback = associateFallbackOf(gate, [scoredAll, shortlist, shown], {
       qualifications: qualificationInfos,
       transcriptTexts,
@@ -926,6 +968,184 @@ function historicalPctFor(
   return blendSparseHistory(pct, stats.totalCases);
 }
 
+function historicalForRisk(
+  anzscoCode: string,
+  quals: readonly QualificationInfo[] | undefined,
+) {
+  const stats = historicalStatsForAnzsco(anzscoCode);
+  const q = scoringQualification(quals ?? []);
+  return withSimilarCases(stats, anzscoCode, {
+    degreeTitle: q?.title ?? null,
+    university: q?.institution ?? null,
+    country: q?.country ?? null,
+  });
+}
+
+function round1Score(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+/** Risk-formula own subject match for ET (precise), or null when ET was not scored. */
+function etPreciseOwnMatchPct(
+  result: Pick<AssessmentResult, "candidates">,
+  quals: readonly QualificationInfo[] | undefined,
+): number | null {
+  const cand = (result.candidates ?? []).find(
+    (c) => normalizeCode(c.anzscoCode) === ENGINEERING_TECHNOLOGIST_CODE,
+  );
+  if (!cand) return null;
+  return ownSubjectMatchPctForOccupation({
+    anzscoCode: cand.anzscoCode,
+    title: cand.title,
+    foundationalPct: cand.foundationalPct,
+    foundationalMatched: cand.foundationalMatched,
+    corePct: cand.corePct,
+    coreMatched: cand.coreMatched,
+    matches: cand.matches,
+    historical: historicalForRisk(cand.anzscoCode, quals),
+    assessmentFlow: cand.assessmentFlow,
+  });
+}
+
+/**
+ * Cache fallback: re-apply max(precise own, formula) on Maybe Suitable when an
+ * older saved result never ran the precise-own path at family-adjust time.
+ */
+function enrichEtOwnSubjectMatchPct(
+  result: AssessmentResult,
+  quals: readonly QualificationInfo[] | undefined,
+): void {
+  const fam = result.familyAdjustment;
+  const ms = fam?.maybeSuitable;
+  if (!fam || !ms) return;
+  const own = etPreciseOwnMatchPct(result, quals);
+  if (own == null) return;
+  applyPreciseOwnMatchToEtCard(ms, own, fam.primaryConfidence);
+}
+
+/**
+ * Write the ET card final score onto the ET occupation (confidence, labels,
+ * work before/after) so ranking, Step 3, Risk and Final review share one value.
+ */
+function syncEtFinalScoreToOccupation(result: AssessmentResult): void {
+  const ms = result.familyAdjustment?.maybeSuitable;
+  if (!ms) return;
+  const finalScore = ms.adjustedConfidence;
+  if (!Number.isFinite(finalScore)) return;
+  const code = normalizeCode(ms.anzscoCode);
+  const cand = (result.candidates ?? []).find(
+    (c) => normalizeCode(c.anzscoCode) === code,
+  );
+  if (cand) {
+    const prev = cand.confidenceScore;
+    cand.confidenceScore = finalScore;
+    const labels = labelsFromFinalScore(finalScore, {
+      capstoneMissing: cand.capstoneApplies !== false && cand.tier3GateMet === false,
+      qualificationCapped: Boolean(cand.qualificationCapped),
+    });
+    cand.confidence = labels.confidence;
+    cand.determination = labels.determination;
+    cand.bandDetermination = labels.bandDetermination;
+    cand.recommended = labels.recommended;
+    const work = cand.workExperienceAnalysis;
+    if (work) {
+      const before = work.confidenceScoreBefore;
+      const after = work.confidenceScoreAfter;
+      if (Number.isFinite(before) && Number.isFinite(after) && Math.abs(after - before) >= 0.05) {
+        const delta = after - before;
+        work.confidenceScoreAfter = finalScore;
+        work.confidenceScoreBefore = round1Score(finalScore - delta);
+      } else {
+        work.confidenceScoreBefore = finalScore;
+        work.confidenceScoreAfter = finalScore;
+      }
+    }
+    // Keep the API candidate order consistent with the final card scores.
+    if (Number.isFinite(prev) && Math.abs(prev - finalScore) >= 0.05) {
+      sortCandidatesByDisplayedScore(result);
+    }
+  }
+  if (normalizeCode(result.anzscoCode) === code) {
+    result.confidenceScore = finalScore;
+    const labels = labelsFromFinalScore(finalScore, {
+      capstoneMissing: result.tier3GateMet === false,
+    });
+    result.confidence = labels.confidence;
+    result.determination = labels.determination;
+    result.bandDetermination = labels.bandDetermination;
+    result.recommended = labels.recommended;
+  }
+}
+
+function degreeFieldCodes(field: DegreeFieldSelection | null | undefined): Set<string> {
+  const codes = field?.matchedAnzscoCodes?.length
+    ? field.matchedAnzscoCodes
+    : field?.matchedAnzsco
+      ? [field.matchedAnzsco]
+      : [];
+  return new Set(codes.map(normalizeCode).filter(Boolean));
+}
+
+function degreeFieldMatchesCode(
+  field: DegreeFieldSelection | null | undefined,
+  anzscoCode: string,
+): boolean {
+  return degreeFieldCodes(field).has(normalizeCode(anzscoCode));
+}
+
+function sortCandidatesByDisplayedScore(result: AssessmentResult): void {
+  const candidates = result.candidates;
+  if (!candidates?.length) return;
+  const family = result.familyAdjustment;
+  const priorities = new Map(
+    (result.gate1?.tracks ?? []).map((track) => [track.track, track.priority ?? 99]),
+  );
+  const displayScore = (candidate: AnzscoCandidate): number => {
+    const code = normalizeCode(candidate.anzscoCode);
+    if (family?.maybeSuitable && normalizeCode(family.maybeSuitable.anzscoCode) === code) {
+      return family.maybeSuitable.adjustedConfidence;
+    }
+    const row = family?.occupations.find(
+      (occupation) =>
+        normalizeCode(occupation.anzscoCode) === code &&
+        occupation.title.trim().toLowerCase() === candidate.title.trim().toLowerCase(),
+    );
+    return row?.adjustedConfidence ?? candidate.confidenceScore;
+  };
+  const ownScore = (candidate: AnzscoCandidate): number => {
+    const code = normalizeCode(candidate.anzscoCode);
+    if (family?.maybeSuitable && normalizeCode(family.maybeSuitable.anzscoCode) === code) {
+      return family.maybeSuitable.ownSubjectMatchPct ??
+        family.maybeSuitable.originalConfidence ??
+        candidate.confidenceScore;
+    }
+    const row = family?.occupations.find(
+      (occupation) =>
+        normalizeCode(occupation.anzscoCode) === code &&
+        occupation.title.trim().toLowerCase() === candidate.title.trim().toLowerCase(),
+    );
+    return row?.originalConfidence ?? candidate.confidenceScore;
+  };
+  candidates.sort((a, b) => {
+    const scoreA = Math.round(displayScore(a) * 10) / 10;
+    const scoreB = Math.round(displayScore(b) * 10) / 10;
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    const matchA = degreeFieldMatchesCode(result.degreeField, a.anzscoCode);
+    const matchB = degreeFieldMatchesCode(result.degreeField, b.anzscoCode);
+    if (matchA !== matchB) return matchA ? -1 : 1;
+    if (a.suggestionStatus && b.suggestionStatus) return 0;
+    const priority = (a.track ? priorities.get(a.track) ?? 99 : 99) -
+      (b.track ? priorities.get(b.track) ?? 99 : 99);
+    if (priority !== 0) return priority;
+    const ownA = ownScore(a);
+    const ownB = ownScore(b);
+    if (ownA !== ownB) return ownB - ownA;
+    const title = a.title.localeCompare(b.title, "en", { sensitivity: "base" });
+    if (title !== 0) return title;
+    return normalizeCode(a.anzscoCode).localeCompare(normalizeCode(b.anzscoCode));
+  });
+}
+
 function alignmentInputs(anzscoCode: string, quals: readonly QualificationInfo[] | undefined) {
   return {
     historicalPct: historicalPctFor(anzscoCode, quals),
@@ -1098,6 +1318,7 @@ export function scoreRoutedOccupations(
   extracted: ExtractedSubjectRow[],
   ctx: ScoringContext,
 ): { scored: ScoredOccupation[]; gate: Gate1Decision; degreeField: DegreeFieldSelection } {
+  extracted = normalizeExtractedSubjects(extracted);
   const diplomaLateral = sameFieldDiplomaLateral({
     qualifications: ctx.qualifications ?? [],
     rows: extracted,
@@ -1118,6 +1339,7 @@ export function scoreRoutedOccupations(
     rubricCodes: academicAll.map((r) => r.anzscoCode),
     lateralEntryDecided,
     lateralEntryConfirmed,
+    durationManualReview: ctx.durationManualReview,
   });
   const scope = scoringScope(gate, extracted, qualifications);
   extracted = scope.rows;
@@ -1167,9 +1389,16 @@ export function scoreRoutedOccupations(
     return { scored: out, gate, degreeField };
   }
 
-  if (!gateIsOpen(gate)) return { scored: [], gate, degreeField };
+  const scoreAll = Boolean(ctx.scoreAllTracks);
+  if (!gateIsOpen(gate) && !scoreAll) return { scored: [], gate, degreeField };
 
   const priority = new Map(openTracks(gate).map((t) => [t.track, t.priority]));
+  // Manual-review unlock: treat every track as open with stable priorities.
+  if (scoreAll && !priority.size) {
+    priority.set("professional_engineer", 1);
+    priority.set("engineering_technologist", 2);
+    priority.set("engineering_associate", 3);
+  }
   for (const rubric of academicAll) {
     const track = trackForAnzsco(rubric.anzscoCode);
     if (!track || !priority.has(track)) continue;
@@ -1227,9 +1456,11 @@ export function scoreRoutedOccupations(
       });
     }
   }
-  const penalized = target
-    ? out
-    : out.map((s) => withDegreeFieldPenalty(s, degreeField));
+  const penalized = target ? out : applyDegreeFieldPenalties(out, degreeField);
+  const preferredCodes = degreeFieldCodes(degreeField);
+  for (const scored of penalized) {
+    scored.degreeTitleMatch = preferredCodes.has(normalizeCode(scored.rubric.anzscoCode));
+  }
   penalized.sort(compareScoredOccupations);
   return { scored: penalized, gate, degreeField };
 }
@@ -1254,13 +1485,71 @@ export function scoringScope<Q extends Pick<QualificationInfo, "level">>(
   };
 }
 
+function normalizeAnzscoDigits(code: string | null | undefined): string {
+  return String(code ?? "").replace(/\D+/g, "");
+}
+
+/** Best unpenalised PE score among codes that match the confirmed study field. */
+function matchingOccupationScore(
+  list: ScoredOccupation[],
+  field: DegreeFieldSelection,
+): number | null {
+  const codes = (field.matchedAnzscoCodes?.length
+    ? field.matchedAnzscoCodes
+    : field.matchedAnzsco
+      ? [field.matchedAnzsco]
+      : []
+  ).map(normalizeAnzscoDigits).filter(Boolean);
+  if (!codes.length) return null;
+  const wanted = new Set(codes);
+  let best: number | null = null;
+  for (const s of list) {
+    if (s.track !== "professional_engineer") continue;
+    if (!wanted.has(normalizeAnzscoDigits(s.rubric.anzscoCode))) continue;
+    const score = s.scored.confidenceScore;
+    if (best == null || score > best) best = score;
+  }
+  return best;
+}
+
+/**
+ * PE field penalties after normal scoring. Related-sibling mismatch only
+ * changes that occupation's card score (for display + PE ranking). ET and
+ * the eventual overall winner use unpenalised matching scores.
+ */
+function applyDegreeFieldPenalties(
+  list: ScoredOccupation[],
+  field: DegreeFieldSelection,
+): ScoredOccupation[] {
+  const matchingScore = matchingOccupationScore(list, field);
+  return list.map((s) => withDegreeFieldPenalty(s, field, matchingScore));
+}
+
 function withDegreeFieldPenalty(
   s: ScoredOccupation,
   field: DegreeFieldSelection,
+  matchingScore: number | null,
 ): ScoredOccupation {
-  // Associate occupations are filtered by field word only. The 15-point
-  // penalty stays on the Professional Engineer track.
+  // Associate / Technologist tracks are not hit by PE field penalties.
   if (s.track !== "professional_engineer") return s;
+  // Related siblings: card-only mismatch penalty (never written to qualification notes).
+  const mismatched = applyFieldMismatchPenalty(
+    s.scored,
+    s.rubric.anzscoCode,
+    field,
+    s.rubric.title,
+    matchingScore,
+  );
+  if (mismatched !== s.scored) {
+    return {
+      ...s,
+      // Re-label from final (penalised) score so bands stay monotonic (Bug D).
+      scored: applyLabelsFromFinalScore(mismatched),
+      // Work-boost baseline stays on the unpenalised subject-match score.
+      confidenceScoreBefore: s.scored.confidenceScore,
+    };
+  }
+  // Legacy §5: remaining PE that stayed but are not the mapped ANZSCO lose 15 pp.
   const next = applyFieldMatchPenalty(s.scored, s.rubric.anzscoCode, field);
   if (next === s.scored) return s;
   const note = field.matchedTitle
@@ -1268,18 +1557,20 @@ function withDegreeFieldPenalty(
     : `Field of study penalty −${FIELD_MATCH_PENALTY_PP} pp.`;
   return {
     ...s,
-    scored: {
+    scored: applyLabelsFromFinalScore({
       ...next,
       qualificationNotes: [...(next.qualificationNotes ?? []), note],
-    },
+    }),
     // Keep the pre-boost baseline in step with the penalised score.
     confidenceScoreBefore: next.confidenceScore,
   };
 }
 
 /**
- * Routed scoring plus a locked occupation: Gate 1 manual review (assessor pick)
- * or Continue with this ANZSCO after a check (user-selected, Gate 1 may be open).
+ * Routed scoring plus an optional selected occupation for UI highlight only.
+ * Percentages always come from the full transcript+inputs score set — selection
+ * never collapses the list or re-scores a single ANZSCO for the case result.
+ * (checkOccupation still scores one occupation for the Check panel.)
  */
 export function scoreWithManualSelection(
   extracted: ExtractedSubjectRow[],
@@ -1296,32 +1587,49 @@ export function scoreWithManualSelection(
   if (!manual || ctx.occupationId?.trim()) {
     return { ...routed, assessorSelected: null };
   }
+  // Open gate: assessor picker is ignored (historical); Continue only highlights.
   if (routed.gate.result !== "manual_review" && !userContinue) {
     return { ...routed, assessorSelected: null };
   }
-  // Business degree: only the assessor's manual-review pick is scored, never a Continue lock.
-  if (routed.gate.businessDegree && userContinue) {
+  // Business / non-engineering degree: never score an ANZSCO (including ET).
+  if (routed.gate.businessDegree) {
     return { ...routed, assessorSelected: null };
   }
-  let targeted: { scored: ScoredOccupation[]; gate: Gate1Decision };
-  try {
-    targeted = scoreRoutedOccupations(extracted, { ...ctx, occupationId: manual.occupationId });
-  } catch (err) {
-    // A saved telecom group choice on a case without ICT60220: keep the gate result.
-    if (err instanceof TelecomNeedsIct60220Error) return { ...routed, assessorSelected: null };
-    throw err;
+  // Field of study "Others": never score until the assessor uses a listed field.
+  if (routed.gate.fieldNotListed) {
+    return { ...routed, assessorSelected: null };
   }
-  if (!targeted.scored.length) return { ...routed, assessorSelected: null };
+  // Duration uncertain: assessor must enter the programme length before any scoring.
+  if (routed.gate.durationUncertain) {
+    return { ...routed, assessorSelected: null };
+  }
+  const selected: AssessorSelected = {
+    anzscoCode: manual.anzscoCode,
+    title: manual.title,
+    occupationId: manual.occupationId,
+    source: userContinue ? "user" : "assessor",
+  };
+  // Gate open (Continue): keep the full ranked list; selection is highlight only.
+  if (routed.scored.length) {
+    return {
+      scored: routed.scored,
+      gate: routed.gate,
+      degreeField: routed.degreeField,
+      assessorSelected: selected,
+    };
+  }
+  // Gate 1 manual review unlock: score every occupation (all tracks), not only
+  // the chosen one, so % stay identical regardless of which card was picked.
+  const unlocked = scoreRoutedOccupations(extracted, {
+    ...ctx,
+    scoreAllTracks: true,
+  });
+  if (!unlocked.scored.length) return { ...routed, assessorSelected: null };
   return {
-    scored: targeted.scored,
+    scored: unlocked.scored,
     gate: routed.gate,
-    degreeField: routed.degreeField,
-    assessorSelected: {
-      anzscoCode: manual.anzscoCode,
-      title: manual.title,
-      occupationId: manual.occupationId,
-      source: userContinue ? "user" : "assessor",
-    },
+    degreeField: unlocked.degreeField,
+    assessorSelected: selected,
   };
 }
 
@@ -1604,18 +1912,19 @@ function applyWorkExperienceJudgements(
     if (occ.rescoreVocational) {
       occ.workExperienceBoost = related;
       const v = occ.rescoreVocational(related);
-      occ.scored = v.scored;
+      occ.scored = applyLabelsFromFinalScore(v.scored);
       occ.vocational = v.detail;
     } else if (related) {
       occ.workExperienceBoost = true;
       // +4 related-work boost, then the same 96% cap as Academic Alignment.
       const cap = assessConfig.academicAlignment.scoreCap;
-      occ.scored = {
+      occ.scored = applyLabelsFromFinalScore({
         ...occ.scored,
         confidenceScore: Math.round(Math.min(cap, before + 4) * 10) / 10,
-      };
+      });
     } else {
       occ.workExperienceBoost = false;
+      occ.scored = applyLabelsFromFinalScore(occ.scored);
     }
 
     const after = occ.scored.confidenceScore;
@@ -1663,9 +1972,9 @@ export async function backfillCachedCandidates(
 ): Promise<boolean> {
   const saved = cached.candidates ?? [];
   const n = assessConfig.maxCandidates;
-  const assessorCode = cached.assessorSelected?.anzscoCode;
   if (!saved.length || !input.rows.length) return false;
-  if (matchedSlotsMissing(saved, n, assessorCode) <= 0) return false;
+  // Natural primary only — selection must not change ET slot backfill (Issue 5).
+  if (matchedSlotsMissing(saved, n, null) <= 0) return false;
   try {
     const { scored } = scoreWithManualSelection(
       input.rows.map(withTermIndex),
@@ -1684,7 +1993,7 @@ export async function backfillCachedCandidates(
       scored,
       Math.max(n, assessConfig.boostShortlist),
     );
-    const fills = matchedBackfill(saved, [...ranked, ...scored], n, rankedView, assessorCode);
+    const fills = matchedBackfill(saved, [...ranked, ...scored], n, rankedView, null);
     if (!fills.length) return false;
     await judgeBackfill(fills, {
       saved: cached.workExperienceJudgements ?? savedCandidateJudgements(saved),
@@ -1696,6 +2005,7 @@ export async function backfillCachedCandidates(
     cached.candidates = rankCandidates(
       [...saved, ...fills.map(candidateFromScored)],
       (code) => priority.get(normalizeCode(code)) ?? 99,
+      cached.degreeField,
     );
     return true;
   } catch {
@@ -1715,21 +2025,22 @@ function savedCandidateJudgements(cands: AnzscoCandidate[]): OccupationWorkJudge
     }));
 }
 
-/**
- * Re-rank Step 4 cards after a boost, with the same keys as the scoring
- * order (recommended, then score; Gate 1 track priority only among
- * recommended occupations). Stable: ties keep their saved order.
- */
+/** Re-rank backfilled candidates by score; degree-field and track rules break ties. */
 export function rankCandidates(
   cands: AnzscoCandidate[],
   priorityOf: (anzscoCode: string) => number = () => 99,
+  degreeField?: DegreeFieldSelection | null,
 ): AnzscoCandidate[] {
   return [...cands].sort((a, b) => {
-    if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
-    if (a.recommended) {
-      const p = priorityOf(a.anzscoCode) - priorityOf(b.anzscoCode);
-      if (p !== 0) return p;
-    }
+    const scoreA = Math.round(a.confidenceScore * 10) / 10;
+    const scoreB = Math.round(b.confidenceScore * 10) / 10;
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    const matchA = degreeFieldMatchesCode(degreeField, a.anzscoCode);
+    const matchB = degreeFieldMatchesCode(degreeField, b.anzscoCode);
+    if (matchA !== matchB) return matchA ? -1 : 1;
+    if (a.suggestionStatus && b.suggestionStatus) return 0;
+    const p = priorityOf(a.anzscoCode) - priorityOf(b.anzscoCode);
+    if (p !== 0) return p;
     if (a.confidenceScore !== b.confidenceScore) return b.confidenceScore - a.confidenceScore;
     if (a.coreMatched !== b.coreMatched) return b.coreMatched - a.coreMatched;
     return b.foundationalMatched - a.foundationalMatched;
@@ -1784,22 +2095,20 @@ function etTiersOf(...lists: ScoredOccupation[][]): EtTierDetail | null {
   }
 }
 
-/** Prefer recommended occupations, then score. Gate 1 track priority only among recommended. */
+/** Rank by displayed score; degree-field and Gate 1 priorities break displayed-score ties. */
 function compareScoredOccupations(a: ScoredOccupation, b: ScoredOccupation): number {
-  if (a.telecomOrder != null || b.telecomOrder != null) {
-    if (a.telecomOrder == null) return 1;
-    if (b.telecomOrder == null) return -1;
-    if (a.telecomOrder !== b.telecomOrder) return a.telecomOrder - b.telecomOrder;
-    return 0;
+  const scoreA = Math.round(a.scored.confidenceScore * 10) / 10;
+  const scoreB = Math.round(b.scored.confidenceScore * 10) / 10;
+  if (scoreA !== scoreB) return scoreB - scoreA;
+  const degreeMatchA = Boolean(a.degreeTitleMatch);
+  const degreeMatchB = Boolean(b.degreeTitleMatch);
+  if (degreeMatchA !== degreeMatchB) return degreeMatchA ? -1 : 1;
+  if (a.telecomOrder != null && b.telecomOrder != null) {
+    return a.telecomOrder - b.telecomOrder;
   }
-  if (a.scored.recommended !== b.scored.recommended) {
-    return a.scored.recommended ? -1 : 1;
-  }
-  if (a.scored.recommended) {
-    const pa = a.trackPriority ?? 99;
-    const pb = b.trackPriority ?? 99;
-    if (pa !== pb) return pa - pb;
-  }
+  const pa = a.trackPriority ?? 99;
+  const pb = b.trackPriority ?? 99;
+  if (pa !== pb) return pa - pb;
   if (a.scored.confidenceScore !== b.scored.confidenceScore) {
     return b.scored.confidenceScore - a.scored.confidenceScore;
   }
@@ -1826,7 +2135,9 @@ function compareScoredOccupations(a: ScoredOccupation, b: ScoredOccupation): num
   ) {
     return a.scored.tier3GateMet ? -1 : 1;
   }
-  return a.rubric.title.localeCompare(b.rubric.title);
+  const byTitle = a.rubric.title.localeCompare(b.rubric.title);
+  if (byTitle !== 0) return byTitle;
+  return normalizeCode(a.rubric.anzscoCode).localeCompare(normalizeCode(b.rubric.anzscoCode));
 }
 
 /**
@@ -2090,6 +2401,8 @@ function buildCandidate(
     gateDowngraded?: boolean;
     routeCapped?: boolean;
     capstoneApplies?: boolean;
+    fieldMismatchPenalty?: number;
+    fieldMismatchReason?: string;
   },
   matches: SubjectMatch[],
   missingSubjects: MissingSubjectsByTier,
@@ -2144,6 +2457,12 @@ function buildCandidate(
     ...(occ?.suggestionStatus ? { suggestionStatus: occ.suggestionStatus } : {}),
     ...(occ?.draftspersonPath ? { draftspersonPath: occ.draftspersonPath } : {}),
     ...(scored.capstoneApplies != null ? { capstoneApplies: scored.capstoneApplies } : {}),
+    ...(scored.fieldMismatchPenalty != null
+      ? {
+          fieldMismatchPenalty: scored.fieldMismatchPenalty,
+          fieldMismatchReason: scored.fieldMismatchReason ?? null,
+        }
+      : {}),
   };
 }
 
@@ -2192,11 +2511,14 @@ export function assessExtractedSubjects(
     priorStudyRows?: ExtractedSubjectRow[];
     /** Continue with this ANZSCO after a check (lock even when Gate 1 is open). */
     userSelectedContinue?: boolean;
+    /** Verify details: send an unreadable programme duration to manual review. */
+    durationManualReview?: boolean;
   },
 ): AssessmentResult {
   // Work-experience boost (opts, tests) is applied in scoring, before the cut.
+  const normalised = normalizeExtractedSubjects(extracted);
   const { scored: scoredAll, gate, assessorSelected, degreeField } = scoreWithManualSelection(
-    extracted.map(withTermIndex),
+    normalised.map(withTermIndex),
     {
       workExperienceBoost: opts?.workExperienceBoost ?? false,
       qualifications: opts?.qualifications,
@@ -2207,10 +2529,15 @@ export function assessExtractedSubjects(
       lateralEntryConfirmed: opts?.lateralEntryConfirmed,
       priorStudyRows: opts?.priorStudyRows,
       userSelectedContinue: opts?.userSelectedContinue || opts?.manualSelection?.source === "user",
+      durationManualReview: opts?.durationManualReview,
     },
     opts?.manualSelection,
   );
-  if (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected) {
+  if (
+    gate.durationUncertain ||
+    gate.durationUnknown ||
+    (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected)
+  ) {
     return gateBlockedResult(gate, extracted);
   }
   const top = cutWithTracks(scoredAll, assessConfig.maxCandidates);
@@ -2226,7 +2553,7 @@ export function assessExtractedSubjects(
       scoredAll,
       assessConfig.maxCandidates,
       rankedView,
-      assessorSelected?.anzscoCode,
+      null,
     ),
   ];
 
@@ -2269,7 +2596,7 @@ export function assessExtractedSubjects(
     transcriptSource,
     mastersFallbackUsed: winner.mastersFallbackUsed,
     candidates,
-    extractedSubjects: extracted,
+    extractedSubjects: normalised,
     qualificationNotes: winner.scored.qualificationNotes,
     gate1: gate,
     assessmentFlow: winner.vocational ? "vocational_units" : "academic",
@@ -2281,8 +2608,15 @@ export function assessExtractedSubjects(
     degreeField,
   };
   withQualificationYear(result, opts?.qualifications);
-  result.familyAdjustment = familyAdjustmentForResult(result, etOwnScore(scoredAll), etTiersOf(scoredAll));
-  if (!opts?.occupationId && !assessorSelected) {
+  result.familyAdjustment = familyAdjustmentForResult(
+    { ...result, assessorSelected: undefined },
+    etOwnScore(scoredAll),
+    etTiersOf(scoredAll),
+    etPreciseOwnMatchPct(result, opts?.qualifications),
+  );
+  syncEtFinalScoreToOccupation(result);
+  sortCandidatesByDisplayedScore(result);
+  if (!opts?.occupationId) {
     const fallback = associateFallbackOf(gate, [scoredAll, shown], opts);
     if (fallback) result.associateFallback = fallback;
   }

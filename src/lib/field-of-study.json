@@ -1,0 +1,295 @@
+{
+  "othersRequiresManualReview": true,
+  "fields": [
+    {
+      "id": "civil",
+      "label": "Civil",
+      "anzscoCodes": ["233211"],
+      "matchingAnzsco": ["233211"],
+      "relatedAnzsco": ["233214", "233212", "233215"],
+      "matchedTitle": "Civil Engineer",
+      "aliases": ["civil", "civil engineering", "civil engg", "civil eng", "b.e. civil", "btech civil"]
+    },
+    {
+      "id": "structural",
+      "label": "Structural",
+      "anzscoCodes": ["233214"],
+      "matchingAnzsco": ["233214"],
+      "relatedAnzsco": ["233211", "233212"],
+      "matchedTitle": "Structural Engineer",
+      "aliases": ["structural", "structural engineering", "structural engg"]
+    },
+    {
+      "id": "geotechnical",
+      "label": "Geotechnical",
+      "anzscoCodes": ["233212"],
+      "matchingAnzsco": ["233212"],
+      "relatedAnzsco": ["233211", "233214"],
+      "matchedTitle": "Geotechnical Engineer",
+      "aliases": ["geotechnical", "geotech", "geotechnical engineering", "soil mechanics"]
+    },
+    {
+      "id": "transport",
+      "label": "Transport",
+      "anzscoCodes": ["233215"],
+      "matchingAnzsco": ["233215"],
+      "relatedAnzsco": ["233211"],
+      "matchedTitle": "Transport Engineer",
+      "aliases": ["transport", "transportation", "transport engineering", "traffic engineering"]
+    },
+    {
+      "id": "water_hydraulic",
+      "label": "Water/Hydraulic",
+      "anzscoCodes": ["233211"],
+      "matchingAnzsco": ["233211"],
+      "relatedAnzsco": ["233215", "233915"],
+      "matchedTitle": "Civil Engineer",
+      "aliases": ["water", "hydraulic", "hydraulics", "water engineering", "hydraulic engineering", "water resources"]
+    },
+    {
+      "id": "electrical",
+      "label": "Electrical",
+      "anzscoCodes": ["233311"],
+      "matchingAnzsco": ["233311"],
+      "relatedAnzsco": ["233411", "263311"],
+      "matchedTitle": "Electrical Engineer",
+      "aliases": ["electrical", "electrical engineering", "electrical engg", "electrical eng", "ee", "power engineering"]
+    },
+    {
+      "id": "electronics",
+      "label": "Electronics",
+      "anzscoCodes": ["233411"],
+      "matchingAnzsco": ["233411"],
+      "relatedAnzsco": ["233311", "263311"],
+      "matchedTitle": "Electronics Engineer",
+      "aliases": ["electronics", "electronic", "electronics engineering", "electronic engineering", "electronics engg"]
+    },
+    {
+      "id": "electrical_electronics",
+      "label": "Electrical & Electronics",
+      "anzscoCodes": ["233311", "233411"],
+      "matchingAnzsco": ["233311", "233411"],
+      "relatedAnzsco": ["263311"],
+      "matchedTitle": "Electrical Engineer",
+      "aliases": [
+        "electrical & electronics",
+        "electrical and electronics",
+        "electrical and electronic",
+        "electrical & electronic",
+        "electrical and electronic engineering",
+        "electrical & electronics engineering",
+        "electrical and electronics engineering",
+        "eee",
+        "e.e.e",
+        "elec. engg",
+        "elec engg",
+        "enbee",
+        "electrical electronics"
+      ]
+    },
+    {
+      "id": "telecommunications",
+      "label": "Telecommunications",
+      "anzscoCodes": ["263311"],
+      "matchingAnzsco": ["263311"],
+      "relatedAnzsco": ["233311", "233411"],
+      "matchedTitle": "Telecommunications Engineer",
+      "aliases": ["telecommunications", "telecommunication", "telecom", "telecoms", "telecommunications engineering"]
+    },
+    {
+      "id": "computer_engineering",
+      "label": "Computer Engineering",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "aliases": [
+        "computer engineering",
+        "computer engg",
+        "computer eng",
+        "comp engg",
+        "computer science and engineering",
+        "computer science engineering",
+        "computer systems engineering"
+      ]
+    },
+    {
+      "id": "computer_science",
+      "label": "Computer Science",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "nonEngineering": true,
+      "aliases": ["computer science", "computer sciences", "computing science", "cs", "bscs", "bs cs", "bsc cs"]
+    },
+    {
+      "id": "information_technology",
+      "label": "Information Technology",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "nonEngineering": true,
+      "aliases": ["information technology", "it", "info tech", "information tech"]
+    },
+    {
+      "id": "mechanical",
+      "label": "Mechanical",
+      "anzscoCodes": ["233512"],
+      "matchingAnzsco": ["233512"],
+      "relatedAnzsco": ["233999", "233511", "233513"],
+      "matchedTitle": "Mechanical Engineer",
+      "aliases": ["mechanical", "mechanical engineering", "mechanical engg", "mechanical eng", "mech engg", "me"]
+    },
+    {
+      "id": "mechatronics",
+      "label": "Mechatronics",
+      "anzscoCodes": ["233999"],
+      "matchingAnzsco": ["233999"],
+      "relatedAnzsco": ["233512", "233411"],
+      "matchedTitle": "Mechatronics Engineer",
+      "aliases": ["mechatronics", "mechatronic", "mechatronics engineering"]
+    },
+    {
+      "id": "industrial_production",
+      "label": "Industrial/Production/Manufacturing",
+      "anzscoCodes": ["233511", "233513"],
+      "matchingAnzsco": ["233511", "233513"],
+      "relatedAnzsco": ["233512"],
+      "matchedTitle": "Industrial Engineer",
+      "aliases": [
+        "industrial",
+        "production",
+        "manufacturing",
+        "industrial engineering",
+        "production engineering",
+        "manufacturing engineering",
+        "industrial/production",
+        "plant engineering"
+      ]
+    },
+    {
+      "id": "chemical",
+      "label": "Chemical",
+      "anzscoCodes": ["233111"],
+      "matchingAnzsco": ["233111"],
+      "relatedAnzsco": ["233112"],
+      "matchedTitle": "Chemical Engineer",
+      "aliases": ["chemical", "chemical engineering", "chemical engg"]
+    },
+    {
+      "id": "materials",
+      "label": "Materials/Metallurgical",
+      "anzscoCodes": ["233112"],
+      "matchingAnzsco": ["233112"],
+      "relatedAnzsco": ["233111"],
+      "matchedTitle": "Materials Engineer",
+      "aliases": ["materials", "metallurgical", "metallurgy", "materials engineering", "metallurgical engineering"]
+    },
+    {
+      "id": "mining",
+      "label": "Mining",
+      "anzscoCodes": ["233611"],
+      "matchingAnzsco": ["233611"],
+      "relatedAnzsco": ["233612"],
+      "matchedTitle": "Mining Engineer",
+      "aliases": ["mining", "mining engineering"]
+    },
+    {
+      "id": "petroleum",
+      "label": "Petroleum",
+      "anzscoCodes": ["233612"],
+      "matchingAnzsco": ["233612"],
+      "relatedAnzsco": ["233611"],
+      "matchedTitle": "Petroleum Engineer",
+      "aliases": ["petroleum", "petroleum engineering"]
+    },
+    {
+      "id": "aeronautical",
+      "label": "Aeronautical/Aerospace",
+      "anzscoCodes": ["233911"],
+      "matchingAnzsco": ["233911"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Aeronautical Engineer",
+      "aliases": ["aeronautical", "aerospace", "aeronautical engineering", "aerospace engineering"]
+    },
+    {
+      "id": "agricultural",
+      "label": "Agricultural",
+      "anzscoCodes": ["233912"],
+      "matchingAnzsco": ["233912"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Agricultural Engineer",
+      "aliases": ["agricultural", "agriculture", "agricultural engineering"]
+    },
+    {
+      "id": "biomedical",
+      "label": "Biomedical",
+      "anzscoCodes": ["233913"],
+      "matchingAnzsco": ["233913"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Biomedical Engineer",
+      "aliases": ["biomedical", "biomedical engineering", "bio medical"]
+    },
+    {
+      "id": "environmental",
+      "label": "Environmental",
+      "anzscoCodes": ["233915"],
+      "matchingAnzsco": ["233915"],
+      "relatedAnzsco": ["233211"],
+      "matchedTitle": "Environmental Engineer",
+      "aliases": ["environmental", "environmental engineering"]
+    },
+    {
+      "id": "naval_marine",
+      "label": "Naval/Marine",
+      "anzscoCodes": ["233916"],
+      "matchingAnzsco": ["233916"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Naval Architect",
+      "aliases": ["naval", "marine", "naval architecture", "marine engineering", "naval/marine", "ocean engineering"]
+    },
+    {
+      "id": "engineering_technology",
+      "label": "Engineering Technology",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "aliases": ["engineering technology", "engg technology", "engineering tech"]
+    },
+    {
+      "id": "business",
+      "label": "Business (non-engineering)",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "business": true,
+      "aliases": [
+        "business",
+        "business administration",
+        "mba",
+        "bba",
+        "commerce",
+        "b.com",
+        "accounting",
+        "finance",
+        "economics",
+        "marketing",
+        "management",
+        "public administration"
+      ]
+    },
+    {
+      "id": "others",
+      "label": "Others",
+      "anzscoCodes": [],
+      "matchingAnzsco": [],
+      "relatedAnzsco": [],
+      "matchedTitle": null,
+      "aliases": []
+    }
+  ]
+}

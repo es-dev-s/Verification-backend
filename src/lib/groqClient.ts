@@ -7,6 +7,8 @@ import "../config.js"; // ensure .env is loaded before reading process.env
 
 const PLACEHOLDERS = new Set(["", "YOUR_API_KEY_HERE", "your_api_key_here"]);
 const DEFAULT_MODEL = "openai/gpt-oss-120b";
+/** Fixed seed for every extraction call. Providers that ignore seed still get temperature 0. */
+export const GROQ_EXTRACTION_SEED = 0;
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
@@ -17,12 +19,46 @@ export class GroqUnavailableError extends Error {
   /** 429 / 5xx / dropped connection: the same request can succeed a moment later. */
   readonly retryable: boolean;
   readonly retryAfterMs: number | null;
-  constructor(message: string, opts: { retryable?: boolean; retryAfterMs?: number | null } = {}) {
+  /** HTTP status when the provider returned an error response. */
+  readonly statusCode: number | null;
+  /** True when the client aborted after requestTimeoutMs. */
+  readonly timedOut: boolean;
+  /** Truncated / invalid JSON body when finish_reason=length or parse failed. */
+  readonly rawContent: string | null;
+  constructor(
+    message: string,
+    opts: {
+      retryable?: boolean;
+      retryAfterMs?: number | null;
+      statusCode?: number | null;
+      timedOut?: boolean;
+      rawContent?: string | null;
+    } = {},
+  ) {
     super(message);
     this.name = "GroqUnavailableError";
     this.retryable = opts.retryable ?? false;
     this.retryAfterMs = opts.retryAfterMs ?? null;
+    this.statusCode = opts.statusCode ?? null;
+    this.timedOut = opts.timedOut ?? false;
+    this.rawContent = opts.rawContent ?? null;
   }
+}
+
+/** One-line diagnostics for parse fallback logs. `fileHash` is the upload sha256. */
+export function formatGroqErrorForLog(err: unknown, fileHash?: string | null): string {
+  let line: string;
+  if (err instanceof GroqUnavailableError) {
+    const status = err.statusCode != null ? String(err.statusCode) : "n/a";
+    line = `status=${status} timeout=${err.timedOut} message=${err.message}`;
+  } else {
+    const message = err instanceof Error ? err.message : String(err);
+    const statusMatch = message.match(/\bHTTP\s+(\d{3})\b/i);
+    const timedOut = /timed out|timeout|aborted/i.test(message);
+    line = `status=${statusMatch?.[1] ?? "n/a"} timeout=${timedOut} message=${message}`;
+  }
+  const hash = fileHash?.trim();
+  return hash ? `${line} sha256=${hash}` : line;
 }
 
 /** Waits before the 2nd and 3rd attempt on a 429 / 5xx. */
@@ -89,6 +125,8 @@ export type GenerateJsonGroqOpts = {
   model?: string;
   /** Waits before each retry of a 429 / 5xx; [] turns retries off. */
   retryDelaysMs?: number[];
+  /** Also retry once the client aborts on requestTimeoutMs. Scoring leaves this off. */
+  retryTimeout?: boolean;
   /** No retry starts after this time (epoch ms). */
   deadlineMs?: number;
   fetchImpl?: typeof fetch;
@@ -108,7 +146,13 @@ type GroqChatResponse = {
   error?: { message?: string; type?: string; code?: string };
 };
 
-type GroqResult = { data: Record<string, unknown>; keyUsed: string; modelUsed: string };
+type GroqResult = {
+  data: Record<string, unknown>;
+  keyUsed: string;
+  modelUsed: string;
+  /** Requests made, including retries (1 = first try succeeded). */
+  attempts?: number;
+};
 
 /** One Groq request; a 429 / 5xx / dropped connection is retried with backoff. */
 export async function generateJsonGroq(
@@ -120,7 +164,7 @@ export async function generateJsonGroq(
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (let attempt = 0; ; attempt++) {
     try {
-      return await requestOnce(prompt, systemPrompt, opts);
+      return { ...(await requestOnce(prompt, systemPrompt, opts)), attempts: attempt + 1 };
     } catch (err) {
       const delay = delays[attempt];
       if (!(err instanceof GroqUnavailableError) || !err.retryable || delay == null) throw err;
@@ -130,6 +174,63 @@ export async function generateJsonGroq(
         `[groq] ${err.message.slice(0, 160)} — retry ${attempt + 1}/${delays.length} in ${wait}ms`,
       );
       await sleep(wait);
+    }
+  }
+}
+
+/** Each key is its own Groq organisation; a daily (TPD) limit lasts far longer than a retry delay. */
+const DAILY_LIMIT_COOLDOWN_MS = 15 * 60_000;
+const keyCooldownUntil = new Map<string, number>();
+
+function isDailyLimit(err: unknown): boolean {
+  return err instanceof GroqUnavailableError && err.statusCode === 429 && /\(TPD\)|per day/i.test(err.message);
+}
+
+/** Keys that are not cooling down after a daily-limit 429 first; order is otherwise kept. */
+export function groqKeysByAvailability(keys: readonly GroqKey[], now = Date.now()): GroqKey[] {
+  const ready = keys.filter((k) => (keyCooldownUntil.get(k.name) ?? 0) <= now);
+  return [...ready, ...keys.filter((k) => !ready.includes(k))];
+}
+
+export function resetGroqKeyCooldowns(): void {
+  keyCooldownUntil.clear();
+}
+
+/**
+ * One call and exactly one retry. The retry goes to the next available key
+ * (a separate quota) when there is one, otherwise the same key after
+ * retryDelayMs. A non-retryable error (unparseable JSON, bad request) is
+ * thrown at once.
+ */
+export async function generateJsonGroqWithFailover(
+  prompt: string,
+  systemPrompt: string,
+  opts: Omit<GenerateJsonGroqOpts, "apiKey" | "retryDelaysMs"> & {
+    keys: readonly GroqKey[];
+    retryDelayMs?: number;
+  },
+): Promise<GroqResult> {
+  const { keys, retryDelayMs = 2_000, ...rest } = opts;
+  const ordered = groqKeysByAvailability(keys);
+  const first = ordered[0];
+  if (!first) throw new Error("Groq is not configured (set GROQ_API_KEY / GROQ_API_KEY_1..N)");
+  const sleep = rest.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  try {
+    return { ...(await requestOnce(prompt, systemPrompt, { ...rest, apiKey: first })), attempts: 1 };
+  } catch (err) {
+    if (!(err instanceof GroqUnavailableError) || !err.retryable) throw err;
+    if (isDailyLimit(err)) keyCooldownUntil.set(first.name, Date.now() + DAILY_LIMIT_COOLDOWN_MS);
+    const next = ordered.find((k) => k !== first && (keyCooldownUntil.get(k.name) ?? 0) <= Date.now());
+    const retryKey = next ?? first;
+    const wait = next ? 0 : Math.max(retryDelayMs, err.retryAfterMs ?? 0);
+    if (rest.deadlineMs != null && Date.now() + wait >= rest.deadlineMs) throw err;
+    console.warn(`[groq] ${err.message.slice(0, 160)} — retry 1/1 on ${retryKey.name}${wait ? ` in ${wait}ms` : ""}`);
+    if (wait) await sleep(wait);
+    try {
+      return { ...(await requestOnce(prompt, systemPrompt, { ...rest, apiKey: retryKey })), attempts: 2 };
+    } catch (retryErr) {
+      if (isDailyLimit(retryErr)) keyCooldownUntil.set(retryKey.name, Date.now() + DAILY_LIMIT_COOLDOWN_MS);
+      throw retryErr;
     }
   }
 }
@@ -169,6 +270,8 @@ async function requestOnce(
       body: JSON.stringify({
         model,
         temperature: 0,
+        // Education, subjects, duration and final-year project all go through here.
+        seed: GROQ_EXTRACTION_SEED,
         max_tokens: maxTokens,
         response_format: { type: "json_object" },
         messages: [
@@ -196,12 +299,12 @@ async function requestOnce(
       if (res.status === 429) {
         throw new GroqUnavailableError(
           `Groq rate limited on ${key.name}: ${detail}`,
-          retry,
+          { ...retry, statusCode: res.status },
         );
       }
       throw new GroqUnavailableError(
         `Groq HTTP ${res.status} on ${key.name}: ${detail}`,
-        retry,
+        { ...retry, statusCode: res.status },
       );
     }
 
@@ -227,6 +330,7 @@ async function requestOnce(
     if (finish === "length") {
       throw new GroqUnavailableError(
         `Groq response truncated (finish_reason=length) on ${key.name}`,
+        { rawContent: text },
       );
     }
     if (!text.trim()) {
@@ -241,11 +345,21 @@ async function requestOnce(
         `Invalid JSON from Groq on ${key.name}: ${
           err instanceof Error ? err.message : String(err)
         }`,
+        { rawContent: text },
       );
     }
 
     if (opts.responseSchema) {
-      data = opts.responseSchema.parse(data) as Record<string, unknown>;
+      try {
+        data = opts.responseSchema.parse(data) as Record<string, unknown>;
+      } catch (err) {
+        throw new GroqUnavailableError(
+          `Invalid JSON from Groq on ${key.name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          { rawContent: text },
+        );
+      }
     }
 
     return { data, keyUsed: key.name, modelUsed: model };
@@ -254,6 +368,7 @@ async function requestOnce(
     if (controller.signal.aborted) {
       throw new GroqUnavailableError(
         `Groq request timed out after ${requestTimeoutMs}ms on ${key.name}`,
+        { timedOut: true, retryable: opts.retryTimeout === true },
       );
     }
     const cause =

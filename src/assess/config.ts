@@ -126,4 +126,17 @@ export const assessConfig = {
   },
   /** Extra percentage points removed from unmatched PE occupations (spec §5). */
   fieldMatchPenaltyPp: floatEnv("ASSESS_FIELD_MATCH_PENALTY_PP", 15),
+  /**
+   * Related-but-not-matching PE occupations (e.g. Electronics when the field
+   * is Electrical): subtract this many percentage points so the matching
+   * occupation ranks first. Value to be confirmed by the team.
+   * Override with ASSESS_FIELD_MISMATCH_PENALTY / FIELD_MISMATCH_PENALTY.
+   */
+  fieldMismatchPenaltyPp: floatEnv(
+    "ASSESS_FIELD_MISMATCH_PENALTY",
+    floatEnv("FIELD_MISMATCH_PENALTY", 5),
+  ),
 };
+
+/** Alias for assessConfig.fieldMismatchPenaltyPp (value to be confirmed by the team). */
+export const FIELD_MISMATCH_PENALTY = assessConfig.fieldMismatchPenaltyPp;

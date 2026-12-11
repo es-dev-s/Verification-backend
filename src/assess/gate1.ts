@@ -40,9 +40,29 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeDegreeTitle } from "../parse/sanitizeExtracted.js";
 import { ASSOCIATE_FALLBACK_THRESHOLD, NEC_ANZSCO } from "./associateFallback.js";
-import { businessDegreeFlag, type BusinessDegreeFlag } from "./businessDegree.js";
+import {
+  businessDegreeFlag,
+  businessDegreeReasonMessage,
+  type BusinessDegreeFlag,
+} from "./businessDegree.js";
+import {
+  durationConflictFlag,
+  durationUncertainFlag,
+  durationUnknownFlag,
+  isDurationUncertainReason,
+  type DurationUncertainFlag,
+  type DurationUnknownFlag,
+} from "./durationUncertain.js";
+import type { DurationConflict } from "./detectProgrammeDuration.js";
 import { evidenceConfig } from "./evidenceConfig.js";
+import {
+  fieldNotListedFlag,
+  othersRequiresManualReview,
+  studyFieldById,
+  type FieldNotListedFlag,
+} from "./fieldOfStudyList.js";
 import { degreeLevelFromTitle } from "./extractSubjects.js";
 import type { VocationalOccupation } from "./loadRubric.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
@@ -149,7 +169,8 @@ export function detectAwardLevel(q: Pick<QualificationInfo, "level" | "title" | 
   award: Gate1AwardLevel;
   aqfLevel: number | null;
 } {
-  const title = (q.title ?? "").trim();
+  // Same cleaned title Upload uses — Honours stays AQF 8 on Verify.
+  const title = (sanitizeDegreeTitle(q.title) ?? q.title ?? "").trim();
   const t = title.toLowerCase();
   const titleLevel = degreeLevelFromTitle(title);
   const codeDigit = (() => {
@@ -167,16 +188,9 @@ export function detectAwardLevel(q: Pick<QualificationInfo, "level" | "title" | 
     return out("graduate_diploma");
   }
   const degreeInTitle = titleLevel === "bachelor" || titleLevel === "master";
-  const certMatch = /\bcert(?:ificate)?\.?\s*(iv|iii|ii|i|[1-4])?\b/.exec(t);
-  if (!degreeInTitle && certMatch) {
-    const n = certMatch[1] ? ROMAN_CERT[certMatch[1]] : null;
-    return out("certificate", n ?? 4);
-  }
-  if (!degreeInTitle && !titleLevel && codeDigit != null && codeDigit <= 4) {
-    return out("certificate", codeDigit);
-  }
   // Clear Diploma / Advanced Diploma / Associate Degree in the title beats a
-  // mismatched Bachelor or Master upload tag (same idea as the certificate guard).
+  // mismatched Bachelor or Master upload tag, and beats a document-name
+  // "Certificate" (Detailed Marks Certificate) that is not the award.
   if (titleLevel === "master") return out("master");
   if (titleLevel === "associate_degree") return out("associate_degree");
   if (titleLevel === "advanced_diploma") return out("advanced_diploma");
@@ -184,6 +198,19 @@ export function detectAwardLevel(q: Pick<QualificationInfo, "level" | "title" | 
     if (codeDigit === 6) return out("advanced_diploma");
     if (codeDigit === 8) return out("graduate_diploma");
     return out("diploma");
+  }
+  // Certificate only when the award itself says so (Certificate I–IV / in|of),
+  // never from document headings like "Detailed Marks Certificate".
+  const certMatch =
+    /\b(?:national\s+)?cert(?:ificate)?\.?\s*(iv|iii|ii|i|[1-4])\b/.exec(t) ??
+    /\b(?:national\s+)?cert(?:ificate)?\.?\s+(?:in|of)\b/.exec(t);
+  if (!degreeInTitle && certMatch) {
+    const levelTok = certMatch[1]?.toLowerCase();
+    const n = levelTok ? ROMAN_CERT[levelTok] : null;
+    return out("certificate", n ?? 4);
+  }
+  if (!degreeInTitle && !titleLevel && codeDigit != null && codeDigit <= 4) {
+    return out("certificate", codeDigit);
   }
   if (titleLevel === "bachelor" || q.level === "bachelor") {
     return /\bhon(?:ou)?rs?\b|\bhons\b/.test(t) ? out("honours") : out("bachelor");
@@ -305,6 +332,13 @@ export type Gate1Input = {
    * top-up / bridging manual review.
    */
   lateralEntryConfirmed?: boolean;
+  /**
+   * Assessor pressed "Send to manual review" on Verify details because the
+   * programme duration could not be read. When a duration is still missing,
+   * Gate 1 returns DURATION_UNKNOWN (same manual-review stop as a business
+   * degree). Ignored once a duration has been entered.
+   */
+  durationManualReview?: boolean;
 };
 
 type QualEval = {
@@ -314,13 +348,18 @@ type QualEval = {
   engineering: EngineeringDecision;
   counted: number | null;
   used: number | null;
-  /** "default": no duration found, Advanced Diploma default used (gate.advancedDiplomaDefaultYears). */
-  source: "counted" | "none" | "default";
+  /**
+   * "manual": assessor entry; "counted": transcript/credits; "default": Advanced
+   * Diploma fallback; "none": unavailable (manual review).
+   */
+  source: "manual" | "counted" | "none" | "default";
   /** True when the counted duration was entered by the assessor. */
   manualCount: boolean;
   /** Flag text when the counted duration was converted from credits. */
   creditConversion: string | null;
   method: string;
+  /** Header vs term-heading disagreement from the detector (null once the assessor entered a duration). */
+  conflict: DurationConflict | null;
   flags: string[];
   /** Business-degree flag on this qualification's own title / field of study (degrees only). */
   business: BusinessDegreeFlag | null;
@@ -328,7 +367,7 @@ type QualEval = {
 
 type Outcome =
   | { kind: "open"; rule: 3 | 4 | 5; reason: string; lateral?: true }
-  | { kind: "manual"; reason: string }
+  | { kind: "manual"; reason: string; durationUncertain?: true }
   | { kind: "fail"; reason: string }
   | { kind: "skip"; reason: string };
 
@@ -359,8 +398,8 @@ export const RULE_LABELS: Record<1 | 2 | 3 | 4 | 5, string> = {
 
 function basisLabel(e: Pick<QualEval, "source" | "manualCount" | "creditConversion">): string {
   if (e.source === "default") return "default: no duration found on the transcript";
+  if (e.source === "manual" || e.manualCount) return "counted duration entered manually";
   if (e.source !== "counted") return "no duration";
-  if (e.manualCount) return "counted duration entered manually";
   return e.creditConversion ? "converted from credits" : "counted from the transcript";
 }
 
@@ -405,21 +444,35 @@ function evaluateQualification(
     isDegreeAward(award) &&
     !business &&
     (degreeCount === 1 || !q.title?.trim());
-  const engineering = decideEngineering({
+  const decided = decideEngineering({
     qualifications: [withFieldOfStudy(q)],
     rows,
     relatedField: routed.route === "vocational" || routed.route === "draftsperson_academic",
     engineeringTitledDegree: tickApplies ? true : null,
     subjectShareOverride: q.engineeringShareOverride ?? null,
   });
+  // Business / non-engineering field: Gate 1 Engineering is No (manual review).
+  const engineering = business
+    ? {
+        ...decided,
+        decision: "no" as const,
+        reason: business.reasonMessage,
+        titleSignal: "other" as const,
+        note: business.reasonMessage,
+      }
+    : decided;
   const count = countDuration(rows, creditContextOf(q));
   // A counted duration entered by the assessor (Transcript data / Verify
-  // details) replaces the transcript count.
+  // details) replaces the transcript count and is marked source "manual".
   const manualCount = q.countedYearsOverride ?? null;
-  const counted = manualCount ?? (isReliableCount(count) ? count.countedYears : null);
+  const countedAuto = isReliableCount(count) ? count.countedYears : null;
+  const counted = manualCount ?? countedAuto;
   // Advanced Diploma with no duration at all: use the configured default.
+  // A header-vs-headings conflict is not "no duration": it stays for review.
   const defaultYears =
-    counted == null && award === "advanced_diploma" ? evidenceConfig.gate.advancedDiplomaDefaultYears : null;
+    counted == null && !count.conflict && award === "advanced_diploma"
+      ? evidenceConfig.gate.advancedDiplomaDefaultYears
+      : null;
   return {
     q,
     award,
@@ -427,23 +480,58 @@ function evaluateQualification(
     engineering,
     counted,
     used: counted ?? defaultYears,
-    source: counted != null ? "counted" : defaultYears != null ? "default" : "none",
+    source:
+      manualCount != null ? "manual" : countedAuto != null ? "counted" : defaultYears != null ? "default" : "none",
     manualCount: manualCount != null,
     creditConversion:
-      manualCount == null && counted != null ? count.creditConversion?.label ?? null : null,
+      manualCount == null && countedAuto != null ? count.creditConversion?.label ?? null : null,
     method:
       manualCount != null
-        ? `entered manually (transcript count: ${count.countedYears != null ? yrs(count.countedYears) : "none"})`
+        ? `entered manually (transcript count: ${count.countedYears != null ? yrs(count.countedYears) : "none"}; ${count.method})`
         : defaultYears != null
           ? `${yrs(defaultYears)} (default: no duration found on the transcript)`
           : count.method,
+    conflict: manualCount == null ? (count.conflict ?? null) : null,
     flags: flagsFor(q, rows),
     business,
   };
 }
 
+function conflictFlagOf(e: QualEval, c: DurationConflict): DurationUncertainFlag {
+  return durationConflictFlag({
+    qualification: label(e),
+    headerYears: c.headerYears,
+    blockYears: c.blockYears,
+    method: e.method,
+    message: c.message,
+  });
+}
+
 function businessFlagOf(q: QualificationInfo, award: Gate1AwardLevel): BusinessDegreeFlag | null {
-  return isDegreeAward(award) ? businessDegreeFlag(q.title, q.fieldOfStudy) : null;
+  if (!isDegreeAward(award)) return null;
+  // Shared list "Business (non-engineering)" uses the existing issue-1 path.
+  if (q.fieldOfStudyId === "business" || studyFieldById(q.fieldOfStudyId)?.business) {
+    const fieldLabel =
+      q.fieldOfStudy?.trim() ||
+      studyFieldById("business")?.label ||
+      "Business (non-engineering)";
+    // Match on a clean "Business" token so "(non-engineering)" does not trip
+    // the engineering-word veto; then rewrite matchedOn/field to the label.
+    const base = businessDegreeFlag(null, "Business") ?? businessDegreeFlag("Business", null);
+    if (!base) return null;
+    const matchedOn = `Field of study "${fieldLabel}"`;
+    return {
+      ...base,
+      title: q.title?.trim() || null,
+      field: fieldLabel,
+      matchedOn,
+      reason: `${matchedOn} is a non-engineering degree (Business, matched "${base.keyword}"), so it goes to manual review, not automatic scoring.`,
+      reasonMessage: businessDegreeReasonMessage(matchedOn),
+    };
+  }
+  // Title + field + raw Others text (before field-listed). Abbreviations
+  // like "BS CS" expand to Computer Science inside businessDegreeFlag.
+  return businessDegreeFlag(q.title, q.fieldOfStudy, q.fieldOfStudy);
 }
 
 /**
@@ -474,7 +562,8 @@ function outcomeFor(e: QualEval, all: readonly QualEval[], lateralEntryConfirmed
     if (d == null) {
       return {
         kind: "manual",
-        reason: `the duration of "${name}" could not be counted from the transcript and was not entered in Transcript data.`,
+        durationUncertain: true,
+        reason: `the duration of "${name}" could not be determined confidently from the transcript and was not entered in Transcript data.`,
       };
     }
     const floor = notEligibleBelowFor(e.award);
@@ -508,7 +597,8 @@ function outcomeFor(e: QualEval, all: readonly QualEval[], lateralEntryConfirmed
   if (d == null) {
     return {
       kind: "manual",
-      reason: `the duration of "${name}" could not be counted from the transcript and was not entered in Transcript data.`,
+      durationUncertain: true,
+      reason: `the duration of "${name}" could not be determined confidently from the transcript and was not entered in Transcript data.`,
     };
   }
   const floor = notEligibleBelowFor(e.award);
@@ -702,6 +792,9 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
     reason: string,
     usedEval: QualEval | null,
     businessDegree: BusinessDegreeFlag | null = null,
+    durationUncertain: DurationUncertainFlag | null = null,
+    fieldNotListed: FieldNotListedFlag | null = null,
+    durationUnknown: DurationUnknownFlag | null = null,
   ): Gate1Decision => {
     const blocked =
       result === "not_eligible" ? "Gate 1 result is not eligible." : "Gate 1 needs manual review.";
@@ -740,6 +833,9 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
       creditConversionNote: usedEval?.creditConversion ?? null,
       engineering: usedEval ? usedEval.engineering : null,
       businessDegree,
+      durationUncertain,
+      fieldNotListed,
+      durationUnknown,
       notes,
     };
   };
@@ -794,19 +890,67 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
     );
   }
 
-  // ---- Rule 2 (case-level): business degree --------------------------------
-  // A business Bachelor / Master / Doctorate, with no engineering
-  // qualification on file, goes to manual review instead of opening
-  // Engineering Technologist.
+  // ---- Rule 2 (case-level): non-engineering degree -------------------------
+  // BEFORE field-listed ("Others"): Computer Science / Physics / Business etc.
+  // must route as NON_ENGINEERING_DEGREE, not FIELD_NOT_LISTED.
   const business = businessDegreeOf(evals);
   if (business) {
+    const category = business.flag.reasonCategory || business.flag.keyword;
+    const matched =
+      business.flag.matchedOn?.trim() ||
+      (business.flag.field
+        ? `Field of study "${business.flag.field}"`
+        : `"${label(business.e)}", matched "${business.flag.keyword}"`);
     return finish(
       "manual_review",
       2,
-      `Manual review needed: business degree ("${label(business.e)}", matched "${business.flag.keyword}"). It goes to manual review, not automatic scoring.`,
+      `Manual review needed: non-engineering degree (${category}) — ${matched}. It goes to manual review, not automatic scoring.`,
       business.e,
       business.flag,
     );
+  }
+
+  // ---- Rule 2 (case-level): field of study not on the list ("Others") ------
+  // Always blocks when the assessor picked Others — even if the degree title
+  // names engineering (ranking has no listed field to map).
+  if (othersRequiresManualReview()) {
+    const othersEval = evals.find((e) => e.q.fieldOfStudyId === "others");
+    if (othersEval) {
+      const flag = fieldNotListedFlag(othersEval.q.fieldOfStudy ?? null);
+      return finish(
+        "manual_review",
+        2,
+        `Manual review needed: ${flag.reason}`,
+        othersEval,
+        null,
+        null,
+        flag,
+      );
+    }
+  }
+
+  // ---- Rule 2 (case-level): assessor sent an unknown duration to review ----
+  // Same stop as a business degree: nothing is scored. A duration entered
+  // afterwards clears this and Gate 1 runs as usual.
+  if (input.durationManualReview) {
+    const missing = proceeding.find((e) => e.used == null);
+    if (missing?.conflict) {
+      const flag = conflictFlagOf(missing, missing.conflict);
+      return finish("manual_review", 2, `Manual review needed: ${flag.reason}`, missing, null, flag);
+    }
+    if (missing) {
+      const flag = durationUnknownFlag(label(missing));
+      return finish(
+        "manual_review",
+        2,
+        `Manual review needed: ${flag.reasonMessage}`,
+        missing,
+        null,
+        null,
+        null,
+        flag,
+      );
+    }
   }
 
   // ---- Rule 2 (case-level): unusual study patterns -------------------------
@@ -855,7 +999,20 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
       return finish("open", o.rule, reason, e);
     }
     if (o.kind === "manual") {
-      return finish("manual_review", 2, `Manual review needed: ${o.reason}`, e);
+      const uncertain =
+        e.conflict && e.used == null
+          ? conflictFlagOf(e, e.conflict)
+          : o.durationUncertain || isDurationUncertainReason(o.reason)
+            ? durationUncertainFlag({ qualification: label(e), method: e.method })
+            : null;
+      return finish(
+        "manual_review",
+        2,
+        `Manual review needed: ${o.reason}`,
+        e,
+        null,
+        uncertain,
+      );
     }
   }
   const failed = candidates.find((e) => outcomes.get(e)?.kind === "fail");

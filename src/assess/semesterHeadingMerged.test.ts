@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { countDuration } from "./qualificationEvidence.js";
+import { countDuration, isReliableCount } from "./qualificationEvidence.js";
 
 /**
  * Anonymised lines from a two-column B.Tech transcript (odd semesters left,
@@ -36,7 +36,7 @@ describe("semester headings on merged two-column text", () => {
     assert.equal(c.finalYear, 4);
     assert.equal(c.unit, "semester");
     assert.deepEqual(c.span, { unit: "semester", first: 1, last: 8 });
-    assert.match(c.method ?? "", /^8 semester headings/);
+    assert.equal(c.method, "semester headings 1–8");
   });
 
   it("ignores 'after 4th semester' as a heading", () => {
@@ -51,14 +51,15 @@ describe("semester headings on merged two-column text", () => {
     assert.equal(c.countedYears, 1);
   });
 
-  it("lateral entry: semesters 3-8 give 3 years, range 3-8", () => {
+  it("lateral entry: semesters 3-8 → highest 8 → 4 years, semesters 1–2 noted as missing", () => {
     const text = ["THIRD", "FOURTH", "FIFTH", "SIXTH", "SEVENTH", "EIGHTH"]
       .map((o) => `${o} Semester\nSubject A T 50 100\nTOTAL`)
       .join("\n");
     const c = countDuration([], { texts: [text] });
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
     assert.deepEqual(c.span, { unit: "semester", first: 3, last: 8 });
-    assert.match(c.method ?? "", /semesters 3–8/);
+    assert.deepEqual(c.missingEarlyTerms, [1, 2]);
+    assert.match(c.method ?? "", /semester headings 3–8 \(highest 8\); semesters 1–2 not shown/);
   });
 
   it("glued all-caps ordinals and mid-line headings count", () => {
@@ -87,10 +88,10 @@ describe("semester headings on merged two-column text", () => {
     assert.deepEqual(c.span, { unit: "semester", first: 1, last: 6 });
   });
 
-  it("I / II restarting each year still counts every heading", () => {
+  it("I / II restarting with no year beside them is not guessed (no count of blocks)", () => {
     const text = ["I", "II", "I", "II", "I", "II"].map((r) => `Semester ${r}\nTOTAL`).join("\n");
     const c = countDuration([], { texts: [text] });
-    assert.equal(c.countedYears, 3);
-    assert.deepEqual(c.span, { unit: "semester", first: 1, last: 6 });
+    assert.equal(c.countedYears, null);
+    assert.equal(isReliableCount(c), false);
   });
 });

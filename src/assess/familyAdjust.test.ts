@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   adjustByFamily,
+  applyPreciseOwnMatchToEtCard,
   etFormulaConfidence,
   familyAdjustmentForResult,
   matchedBackfill,
@@ -83,6 +84,42 @@ describe("family adjustment", () => {
     assert.equal(r.maybeSuitable?.adjustedConfidence, 80);
     assert.equal(r.maybeSuitable?.source, "own_score");
     assert.equal(r.maybeSuitable?.originalConfidence, 80);
+  });
+
+  it("Barinder: precise own 63.8% lifts ET card above formula 63.1% at source", () => {
+    // Academic own may round below the formula; Risk own is passed in precise.
+    const r = adjustByFamily(
+      occ("233311", "Electrical Engineer", 71),
+      [occ("233914", "Engineering Technologist", 63)],
+      { etPreciseOwnMatchPct: 63.8 },
+    );
+    assert.equal(r.maybeSuitable?.formulaConfidence, 63.1);
+    assert.equal(r.maybeSuitable?.ownSubjectMatchPct, 63.8);
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 63.8);
+    assert.equal(r.maybeSuitable?.source, "own_score");
+    assert.equal(r.maybeSuitable?.capped, false);
+    assert.equal(r.maybeSuitable?.originalConfidence, 63);
+  });
+
+  it("Sri Lankan: formula 64.1% stays above precise own 38.7%", () => {
+    const r = adjustByFamily(
+      occ("233311", "Electrical Engineer", 71.9),
+      [occ("233914", "Engineering Technologist", 38)],
+      { etPreciseOwnMatchPct: 38.7 },
+    );
+    assert.equal(r.maybeSuitable?.formulaConfidence, 64.1);
+    assert.equal(r.maybeSuitable?.ownSubjectMatchPct, 38.7);
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 64.1);
+    assert.equal(r.maybeSuitable?.source, "formula");
+  });
+
+  it("cache fallback applyPreciseOwnMatchToEtCard raises stale formula card", () => {
+    const r = adjustByFamily(occ("233311", "Electrical Engineer", 71), [
+      occ("233914", "Engineering Technologist", 63),
+    ]);
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 63.1);
+    applyPreciseOwnMatchToEtCard(r.maybeSuitable!, 63.8, r.primaryConfidence);
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 63.8);
   });
 
   it("ET own score above the primary is capped one point below", () => {
@@ -172,5 +209,34 @@ describe("family adjustment", () => {
       const fills = matchedBackfill(top, [...top, c("233112", 50), c("233112", 50)], 3, view);
       assert.deepEqual(fills.map((f) => f.anzscoCode), ["233112"]);
     });
+  });
+});
+
+describe("primary is an nec occupation sharing 233999 with an alternative", () => {
+  it("keeps both 233999 rows apart and caps ET below the Mechatronics primary", () => {
+    const r = adjustByFamily(
+      occ("233999", "Mechatronics Engineer", 90.2),
+      [
+        occ("233999", "Automation & Control Engineer (Mechatronics/Industrial specialisation)", 80),
+        occ("233512", "Mechanical Engineer", 79),
+      ],
+      { etPreciseOwnMatchPct: 76.9 },
+    );
+    const nec = r.occupations.filter((o) => o.anzscoCode === "233999");
+    assert.deepEqual(
+      nec.map((o) => [o.title.split(" (")[0], o.adjustedConfidence, o.isPrimary]),
+      [
+        ["Mechatronics Engineer", 90.2, true],
+        ["Automation & Control Engineer", 80, false],
+      ],
+    );
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 84.2);
+    assert.ok(r.maybeSuitable!.adjustedConfidence < r.primaryConfidence);
+  });
+
+  it("ET above an nec primary is capped one point below it", () => {
+    const r = adjustByFamily(occ("233999", "Mechatronics Engineer", 80), [], { etPreciseOwnMatchPct: 84.2 });
+    assert.equal(r.maybeSuitable?.adjustedConfidence, 79);
+    assert.equal(r.maybeSuitable?.capped, true);
   });
 });

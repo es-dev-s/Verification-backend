@@ -7,7 +7,7 @@
  */
 import { prisma } from "../lib/prisma.js";
 import { assessConfig } from "./config.js";
-import { extractSubjectsDetailed } from "./extractSubjects.js";
+import { extractSubjectsDetailed, failedPagesOf, pagesFailedWarning } from "./extractSubjects.js";
 import {
   answeredLateralYes,
   lateralAuditOf,
@@ -193,9 +193,11 @@ async function readMissingPriorSubjects(caseId: string): Promise<number> {
     await new Promise((resolve) => setTimeout(resolve, PARTIAL_REREAD_WAIT_MS));
     result = await extractSubjectsDetailed(sources, { deadlineMs });
   }
-  // A partial read is not saved: the earlier-study subjects would be incomplete.
-  if (result.partial) {
-    throw new PriorStudyNotReadyError("Some pages couldn't be read. Try again.");
+  // A read with pages still failed after the retry is not saved (subjects would be
+  // incomplete). Only failed pages warn — a short subject count with every page read does not.
+  const warning = pagesFailedWarning(failedPagesOf(result.pageSuccess));
+  if (warning) {
+    throw new PriorStudyNotReadyError(`${warning} Try again.`);
   }
   const rows = result.rows;
   if (!rows.length) {

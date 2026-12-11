@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { generateJsonGroq, GROQ_RETRY_DELAYS_MS } from "./groqClient.js";
+import { generateJsonGroq, GROQ_EXTRACTION_SEED, GROQ_RETRY_DELAYS_MS } from "./groqClient.js";
 
 const key = { name: "GROQ_API_KEY_1", value: "test" };
 
@@ -16,6 +16,20 @@ function scriptedFetch(responses: Array<() => Response>) {
   const fetchImpl = (async () => responses[calls++]!()) as unknown as typeof fetch;
   return { fetchImpl, calls: () => calls };
 }
+
+describe("Groq extraction sampling", () => {
+  it("sends temperature 0 and a fixed seed on every call", async () => {
+    let body: { temperature?: number; seed?: number } = {};
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body)) as { temperature?: number; seed?: number };
+      return okResponse({ ok: true });
+    }) as typeof fetch;
+    await generateJsonGroq("p", "s", { apiKey: key, fetchImpl, retryDelaysMs: [] });
+    assert.equal(body.temperature, 0);
+    assert.equal(body.seed, GROQ_EXTRACTION_SEED);
+    assert.equal(GROQ_EXTRACTION_SEED, 0);
+  });
+});
 
 describe("Groq retry", () => {
   it("retries 429 then 503 with 2s / 5s waits and returns the third answer", async () => {
@@ -71,6 +85,53 @@ describe("Groq retry", () => {
       /rate limited/,
     );
     assert.equal(off.calls(), 1);
+  });
+
+  it("retries a timeout once when education asks, and not by default", async () => {
+    const hanging = (untilCall: number) => {
+      let calls = 0;
+      const fetchImpl = (async (_url: string, init?: RequestInit) => {
+        calls += 1;
+        if (calls <= untilCall) {
+          await new Promise<void>((_resolve, reject) => {
+            const abort = () => {
+              const err = new Error("The operation was aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (init?.signal?.aborted) abort();
+            else init?.signal?.addEventListener("abort", abort, { once: true });
+          });
+        }
+        return okResponse({ degreeTitle: "Bachelor of Engineering" });
+      }) as typeof fetch;
+      return { fetchImpl, calls: () => calls };
+    };
+
+    const once = hanging(1);
+    const recovered = await generateJsonGroq("p", "s", {
+      apiKey: key,
+      fetchImpl: once.fetchImpl,
+      requestTimeoutMs: 30,
+      retryDelaysMs: [5],
+      retryTimeout: true,
+      sleep: async () => undefined,
+    });
+    assert.equal(once.calls(), 2);
+    assert.equal(recovered.data.degreeTitle, "Bachelor of Engineering");
+
+    const noRetry = hanging(1);
+    await assert.rejects(
+      generateJsonGroq("p", "s", {
+        apiKey: key,
+        fetchImpl: noRetry.fetchImpl,
+        requestTimeoutMs: 30,
+        retryDelaysMs: [5],
+        sleep: async () => undefined,
+      }),
+      /timed out/,
+    );
+    assert.equal(noRetry.calls(), 1);
   });
 
   it("does not start a retry past the deadline", async () => {

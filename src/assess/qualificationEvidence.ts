@@ -7,6 +7,11 @@
  *  - the final-year project pick for the Tier 3 gate.
  * Policy numbers live in evidenceConfig.ts.
  */
+import {
+  detectProgrammeDuration,
+  type DurationBlockUnit,
+  type DurationConflict,
+} from "./detectProgrammeDuration.js";
 import { evidenceConfig } from "./evidenceConfig.js";
 import { hasTopicWord } from "./matchSubjects.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
@@ -105,6 +110,16 @@ export function parseTerm(raw: string | null | undefined): TermInfo | null {
     let y = yA ? toNum(yA[2]) : yB ? toNum(yB[1]) : null;
     if (y != null && yWord === "level" && y >= 100) y = Math.floor(y / 100);
     if (y != null && y >= 1 && y <= 7) yearOfStudy = y;
+    // "Final Year" (no number): treat as year 4 when no other year is printed on the label.
+    if (yearOfStudy == null && /\bfinal\s+year\b/.test(s)) yearOfStudy = 4;
+
+    // Odd / Even semester (common on Indian / Sri Lankan sheets).
+    const oddEven =
+      s.match(/\b(odd|even)\s+(?:semester|sem)\b/) ?? s.match(/\b(?:semester|sem)\s*[-:#.]?\s*(odd|even)\b/);
+    if (oddEven) {
+      termNum = oddEven[1] === "odd" ? 1 : 2;
+      termWord = "semester";
+    }
 
     const tA = s.match(new RegExp(`\\b${TERM_WORD}\\.?\\s*[-:#]?\\s*${NUM}\\b`));
     const tB = s.match(new RegExp(`\\b${NUM}\\s*-?\\s*${TERM_WORD}\\b`));
@@ -491,6 +506,10 @@ export type DurationCount = {
   creditConversion: CreditConversion | null;
   /** First and last study period printed (display only; null for calendar years or no periods). */
   span?: { unit: Exclude<TermUnit, "calendar">; first: number; last: number } | null;
+  /** Header duration and term headings disagree: no years, manual review (DURATION_CONFLICT). */
+  conflict?: DurationConflict | null;
+  /** Term numbers before the first printed block (Semesters 1–2 when only 3–6 appear). */
+  missingEarlyTerms?: number[];
 };
 
 export type CreditSystem = "default" | "ects" | "usSemester" | "australianCreditPoints";
@@ -569,267 +588,144 @@ export function creditsToYears(
   };
 }
 
-const HEAD_NUM =
-  "\\d{1,2}(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|viii|vii|iii|ii|iv|vi|ix|i|v|x";
-const YEAR_OF_STUDY_RE = new RegExp(`\\byear\\s+of\\s+study\\s*[-:#.]?\\s*(${HEAD_NUM})\\b`, "gi");
-
-function studyYearToken(raw: string | undefined): number | null {
-  const n = toNum(raw);
-  return n != null && n >= 1 && n <= 7 ? n : null;
-}
-
-/** Year of study anywhere in the text ("IV YEAR", "3rd Year", "Year of study: 3"). Not a calendar year. */
-const YEAR_ANY_RE = new RegExp(
-  `\\b(?:(?:year|yr)(?:\\s+of\\s+study)?\\.?\\s*[-:#.]?\\s*(${HEAD_NUM})|(${HEAD_NUM})\\s*[-:#.]?\\s*(?:year|yr))\\b`,
-  "gi",
-);
-
-/** Highest year-of-study number printed on the transcript ("IV YEAR" → 4, "3rd Year" mid-line → 3). */
-function maxStudyYear(text: string): number | null {
-  const found: number[] = [];
-  const push = (raw: string | undefined) => {
-    const n = studyYearToken(raw);
-    if (n != null) found.push(n);
-  };
-  YEAR_ANY_RE.lastIndex = 0;
-  for (const m of text.matchAll(YEAR_ANY_RE)) push(m[1] ?? m[2]);
-  YEAR_OF_STUDY_RE.lastIndex = 0;
-  for (const m of text.matchAll(YEAR_OF_STUDY_RE)) push(m[1]);
-  return found.length ? Math.max(...found) : null;
-}
-
-/** Highest year of study printed on a subject row. A bare "Semester 5" does not count. */
-function maxRowStudyYear(rows: readonly ExtractedSubjectRow[]): number | null {
-  let max: number | null = null;
-  for (const row of rows) {
-    if (!mentionsYear(row.yearOrSemester)) continue;
-    const year = parseTerm(row.yearOrSemester)?.yearOfStudy ?? null;
-    if (year != null && (max == null || year > max)) max = year;
-  }
-  return max;
-}
-
-/** Semester word, then a number ("Semester 3", "Sem-IV", "SEM SE5"). */
-const SEM_THEN_NUM_RE = new RegExp(
-  `(?<![a-z0-9])sem(?:ester)?\\.?\\s*[-:#.]?\\s*(?:se\\s?(?=\\d))?(${HEAD_NUM})(?![a-z0-9])`,
-  "gi",
-);
-/** Number, then the semester word ("2nd Semester", "IV SEM", "FIFTH Semester"). */
-const NUM_THEN_SEM_RE = new RegExp(
-  `(?<![a-z0-9])(${HEAD_NUM})\\s*[-:#.]?\\s*sem(?:ester)?(?![a-z0-9])`,
-  "gi",
-);
-/**
- * All-caps ordinal word glued to the text before it, as two-column PDFs merge
- * lines ("TOTALEIGHTH Semester", "NameSIXTH Semester").
- */
-const GLUED_ORDINAL_SEM_RE =
-  /(FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH)\s*[-:#.]?\s*(?:SEM(?:ESTER)?|Sem(?:ester)?)(?![a-zA-Z0-9])/g;
-/** "after 4th semester", "up to 6th semester", "in semester 3": a mention, not a heading. */
-const NOT_A_HEADING_BEFORE_RE = /\b(?:after|before|up\s*to|upto|till|until|of|in|from)\s+(?:the\s+)?$/i;
-
-/** Grade point glued to Semester ("2.7 Semester", "9.9Semester") is not a heading. */
-function isGradePointGlue(line: string, hitStart: number): boolean {
-  if (hitStart < 2) return false;
-  return /\d\.$/.test(line.slice(0, hitStart));
-}
-
-/** "Semester CH:" / "Sem CH" credit-hour summary lines are not semester headings. */
-function isSemesterCreditHours(line: string, hitEnd: number): boolean {
-  return /^\s*[-:#.]?\s*(?:C\.?\s*H\.?\b|credit\s*hours?\b)/i.test(line.slice(hitEnd));
-}
-
-/**
- * Semester numbers printed as headings anywhere on the transcript, mid-line
- * too, in reading order. "Semester Project" has no number, so it is skipped.
- * Ignores Semester CH credit summaries and GPA digits glued onto Semester.
- */
-function semesterHeadingNumbers(text: string): number[] {
-  const found: number[] = [];
-  for (const line of text.split("\n")) {
-    const hits: Array<{ start: number; end: number; raw: string }> = [];
-    for (const re of [SEM_THEN_NUM_RE, NUM_THEN_SEM_RE, GLUED_ORDINAL_SEM_RE]) {
-      re.lastIndex = 0;
-      for (const m of line.matchAll(re)) {
-        hits.push({ start: m.index!, end: m.index! + m[0].length, raw: m[1] });
-      }
-    }
-    hits.sort((a, b) => a.start - b.start || b.end - a.end);
-    let taken = -1;
-    for (const hit of hits) {
-      if (hit.start < taken) continue;
-      if (NOT_A_HEADING_BEFORE_RE.test(line.slice(Math.max(0, hit.start - 20), hit.start))) continue;
-      // GPA digits before "Semester" ("2.7 Semester CH") look like a semester number.
-      if (isGradePointGlue(line, hit.start)) continue;
-      // Credit-hour summaries ("Semester CH: 17.0") are not period headings.
-      if (isSemesterCreditHours(line, hit.end)) continue;
-      const num = studyYearToken(hit.raw) ?? toNum(hit.raw);
-      if (num == null || num < 1 || num > 16) continue;
-      found.push(num);
-      taken = hit.end;
-    }
-  }
-  return found;
-}
-
-/**
- * Semesters counted from the headings. Distinct numbers, first to last printed
- * (semesters 3–8 → 6, range 3–8). When only I / II repeat (restarting each
- * year), every heading counts as one, range 1..count, as before. Other repeats
- * (a summary table listing the semesters again) are counted once.
- */
-function semesterHeadingSpan(text: string): { count: number; first: number; last: number } | null {
-  const all = semesterHeadingNumbers(text);
-  if (!all.length) return null;
-  const distinct = [...new Set(all)].sort((a, b) => a - b);
-  const restarts = distinct.length < all.length && distinct[distinct.length - 1] <= 2;
-  if (restarts) return { count: all.length, first: 1, last: all.length };
-  return { count: distinct.length, first: distinct[0], last: distinct[distinct.length - 1] };
-}
-
-/** Season word then a calendar year ("Fall 2017", "Spring 2021", "Autumn-2019"). */
-/** Season+year; allow light OCR glue before the season ("WaringFall 2017"). */
-const SEASON_YEAR_RE =
-  /(?<![a-z])(fall|autumn|spring|summer|winter)\s*[,.\-/]?\s*(19[5-9]\d|20\d{2})(?![0-9])/gi;
-
-/**
- * Academic years implied by Fall/Spring-style headings in the OCR text.
- * Same mapping as parseTerm: Fall/Autumn = that year; Spring/Summer/Winter with
- * one year maps back one (Spring 2021 -> 2020). Distinct years, first to last.
- */
-function seasonHeadingAcademicYears(text: string): number[] {
-  const found: number[] = [];
-  SEASON_YEAR_RE.lastIndex = 0;
-  for (const m of text.matchAll(SEASON_YEAR_RE)) {
-    const season = m[1]!.toLowerCase();
-    const y = Number(m[2]);
-    const academicYear =
-      season !== "fall" && season !== "autumn" ? y - 1 : y;
-    found.push(academicYear);
-  }
-  return found;
-}
-
-/**
- * Programme length from seasonal headings on the page (two-column Fall/Spring
- * transcripts whose subject rows only kept the left column). Null when fewer
- * than two seasonal headings are present.
- */
-function seasonHeadingSpan(
-  text: string,
-): { count: number; first: number; last: number } | null {
-  const all = seasonHeadingAcademicYears(text);
-  if (all.length < 2) return null;
-  const first = Math.min(...all);
-  const last = Math.max(...all);
-  const count = last - first + 1;
-  if (count < 2) return null;
-  return { count, first, last };
-}
-
-/** Duration from Fall/Spring (etc.) headings printed on the transcript text. */
-function durationFromSeasonHeadings(texts: readonly string[] | null | undefined): Pick<
-  DurationCount,
-  "countedYears" | "unit" | "method" | "finalYear" | "span"
-> | null {
-  if (!texts?.some((t) => t?.trim())) return null;
-  const blob = texts.filter(Boolean).join("\n");
-  const span = seasonHeadingSpan(blob);
-  if (!span) return null;
-  const { count, first, last } = span;
-  return {
-    countedYears: count,
-    unit: "calendar",
-    method: `fall/spring headings on the transcript (academic years ${first}–${last})`,
-    finalYear: last,
-    span: null,
-  };
-}
-
-function yearDuration(year: number): Pick<
-  DurationCount,
-  "countedYears" | "unit" | "method" | "finalYear" | "span"
-> {
-  return {
-    countedYears: year,
-    unit: "year",
-    method: `year ${year} printed on the transcript`,
-    finalYear: year,
-    span: { unit: "year", first: year, last: year },
-  };
-}
-
-/**
- * Duration from the transcript text. Each distinct semester number printed
- * as a heading is one semester (semesters 1–8 → 4 years, 3–8 → 3 years);
- * repeating I / II headings count one each (8 headings → 4 years). A printed year of study replaces that
- * count when it is higher: three Year 3 transcripts whose semesters restart
- * at 1 and 2 are 3 years, not 2. A lower year mention does not shorten a
- * longer semester span. Null when the text has neither.
- */
-function durationFromHeadings(texts: readonly string[] | null | undefined): Pick<
-  DurationCount,
-  "countedYears" | "unit" | "method" | "finalYear" | "span"
-> | null {
-  if (!texts?.some((t) => t?.trim())) return null;
-  const blob = texts.filter(Boolean).join("\n");
-  const year = maxStudyYear(blob);
-  const sems = semesterHeadingSpan(blob);
-  const headings = sems?.count ?? 0;
-  if (sems && headings >= 2) {
-    const { first, last } = sems;
-    const finalYear = Math.ceil(headings / 2);
-    if (year == null || year <= finalYear) {
-      return {
-        countedYears: roundHalf(headings / 2),
-        unit: "semester",
-        method:
-          first === 1
-            ? `${headings} semester headings on the transcript`
-            : `${headings} semester headings on the transcript (semesters ${first}–${last})`,
-        finalYear,
-        span: { unit: "semester", first, last },
-      };
-    }
-  }
-  if (year != null) return yearDuration(year);
+function unitOf(unit: DurationBlockUnit | null): TermUnit | null {
+  if (unit === "semester" || unit === "term") return "semester";
+  if (unit === "trimester" || unit === "quarter") return unit;
+  if (unit === "year" || unit === "part") return "year";
+  if (unit === "calendar") return "calendar";
   return null;
 }
 
-/** A printed year of study replaces a shorter semester count. A year span is left as counted. */
-function withHigherPrintedYear(count: DurationCount, printedYear: number | null): DurationCount {
-  if (printedYear == null || count.unit === "year") return count;
-  const ceiling = count.finalYear ?? count.countedYears ?? 0;
-  if (count.countedYears != null && printedYear <= ceiling) return count;
-  return {
-    ...count,
-    ...yearDuration(printedYear),
-    confidence: "high",
-    source: "terms",
-    creditConversion: null,
-  };
+/** A row's printed period in the detector's words ("SE5" → "Semester 5", "Spring 2020" kept). */
+/**
+ * `withYear`: other rows are labelled "Year N", so a semester row keeps its year
+ * ("Year 2 Semester 1", not running "Semester 3") and the detector reads one
+ * Year-led layout instead of mixing years with running semesters.
+ */
+function normalizedTermLabel(t: TermInfo, withYear = false): string | null {
+  if (t.unit === "calendar") return t.academicYear != null ? `Academic Year ${t.academicYear}` : null;
+  if (t.unit === "year") return t.yearOfStudy != null ? `Year ${t.yearOfStudy}` : null;
+  if (t.termIndex == null) return null;
+  const word = t.unit === "semester" ? "Semester" : t.unit === "trimester" ? "Trimester" : "Quarter";
+  if (withYear && t.yearOfStudy != null && t.termInYear != null) return `Year ${t.yearOfStudy} ${word} ${t.termInYear}`;
+  return `${word} ${t.termIndex}`;
 }
 
 /**
- * Count programme length from the rows of one qualification: a year number
- * printed on the transcript, otherwise the number of semester headings (ignoring
- * Semester CH credit summaries and GPA digits glued to Semester), then a longer
- * reliable subject-row calendar or Fall/Spring OCR span when that beats a shorter
- * heading count, then the years / semesters on the subject rows; when those
- * cannot be counted reliably, the credit total (assessor value first) converted
- * to years. A half year is then rounded up to the whole year (duration.roundHalfUp).
+ * Text the detector reads: the transcript texts at this level plus the
+ * distinct periods printed on the subject rows (normalised by parseTerm).
+ * Row periods only join when enough rows carry one, so two stray
+ * "Semester 1" labels do not become a 1-year programme.
+ */
+function durationInput(rows: readonly ExtractedSubjectRow[], texts: CreditContext["texts"]): string {
+  const parts = (texts ?? []).filter((t): t is string => !!t?.trim());
+  const cfg = evidenceConfig.duration;
+  const terms = rows.map((r) => parseTerm(r.yearOrSemester)).filter((t): t is TermInfo => !!t);
+  if (rows.length && terms.length >= cfg.minTermRows && terms.length >= cfg.minTermCoverage * rows.length) {
+    const labels = new Set<string>();
+    const withYear = terms.some((t) => t.unit === "year");
+    for (const t of terms) {
+      const label = normalizedTermLabel(t, withYear);
+      if (label) labels.add(label);
+    }
+    if (labels.size) parts.push([...labels].join("\n"));
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Programme length of one qualification. The ONLY duration source is
+ * detectProgrammeDuration (highest printed term number, or a header duration;
+ * a disagreement between the two is a conflict for manual review). Only when
+ * no term heading or header is printed is the credit total (assessor value
+ * first) converted to years. Assessor entries never pass through here.
  */
 export function countDuration(
   rows: readonly ExtractedSubjectRow[],
   ctx: CreditContext = {},
 ): DurationCount {
-  return roundedUpCount(countDurationUnrounded(rows, ctx));
+  const byTerms = countFromTerms(rows);
+  const base = {
+    creditTotal: byTerms.creditTotal,
+    rowsWithTerm: byTerms.rowsWithTerm,
+    rowCount: byTerms.rowCount,
+  };
+  const detected = detectProgrammeDuration(durationInput(rows, ctx.texts));
+  const unit = unitOf(detected.unit);
+  const span =
+    unit && unit !== "calendar" && detected.firstTerm != null && detected.maxTerm != null
+      ? { unit, first: detected.firstTerm, last: detected.maxTerm }
+      : null;
+
+  const conflict = detected.conflicts[0];
+  if (conflict) {
+    return {
+      ...base,
+      countedYears: null,
+      unit,
+      confidence: "low",
+      method: conflict.message,
+      finalYear: null,
+      source: null,
+      creditConversion: null,
+      span,
+      conflict,
+    };
+  }
+
+  if (detected.years != null && detected.source) {
+    const missing = detected.missingEarlyTerms;
+    const note =
+      missing.length && unit
+        ? `; ${unit}${missing.length === 1 ? "" : "s"} ${missing.length === 1 ? missing[0] : `${missing[0]}–${missing[missing.length - 1]}`} not shown on the transcript`
+        : "";
+    return roundedUpCount({
+      ...base,
+      countedYears: detected.years,
+      unit,
+      // Most of the programme missing (Semesters 7–8 only): shown, not trusted.
+      confidence: detected.partial ? "low" : "high",
+      method: `${detected.source}${note}${detected.partial ? "; partial record, not the whole programme" : ""}`,
+      finalYear: unit === "calendar" ? detected.maxTerm : Math.max(1, Math.ceil(detected.years)),
+      source: "terms",
+      creditConversion: null,
+      span,
+      missingEarlyTerms: missing,
+    });
+  }
+
+  const credits = ctx.creditTotalOverride ?? byTerms.creditTotal;
+  const conversion = creditsToYears(credits, detectCreditSystem(rows, ctx));
+  if (!conversion) {
+    return {
+      ...base,
+      countedYears: null,
+      unit: null,
+      confidence: "low",
+      method: "no term headings or programme duration printed on the transcript",
+      finalYear: null,
+      source: null,
+      creditConversion: null,
+      span: null,
+    };
+  }
+  return roundedUpCount({
+    ...base,
+    countedYears: conversion.years,
+    unit: null,
+    confidence: "medium",
+    method: `${conversion.label.charAt(0).toLowerCase()}${conversion.label.slice(1)}`,
+    finalYear: Math.max(1, Math.ceil(conversion.years)),
+    source: "credits",
+    creditConversion: conversion,
+    span: null,
+  });
 }
 
 /**
- * Final step: a counted half year (3.5) becomes the next whole year (4) when
- * evidenceConfig.duration.roundHalfUp is on. The raw count stays in the
- * method text. Assessor entries never pass through here.
+ * Final step: a counted half year (3.5, e.g. "Duration 3.5 years") becomes the
+ * next whole year (4) when evidenceConfig.duration.roundHalfUp is on. The raw
+ * count stays in the method text. Assessor entries never pass through here.
  */
 export function roundedUpCount(count: DurationCount): DurationCount {
   const raw = count.countedYears;
@@ -844,74 +740,6 @@ export function roundedUpCount(count: DurationCount): DurationCount {
   };
 }
 
-function countDurationUnrounded(
-  rows: readonly ExtractedSubjectRow[],
-  ctx: CreditContext,
-): DurationCount {
-  const byTerms = countFromTerms(rows);
-  const headed = durationFromHeadings(ctx.texts);
-  const seasonal = durationFromSeasonHeadings(ctx.texts);
-  const printedYear = Math.max(
-    maxStudyYear((ctx.texts ?? []).filter(Boolean).join("\n")) ?? 0,
-    maxRowStudyYear(rows) ?? 0,
-  ) || null;
-  // When numbered headings fired, a longer reliable calendar (subject-row
-  // Fall/Spring) or seasonal OCR span beats a shorter heading count so false
-  // "Semester CH" / GPA glue cannot force 2 years over a 4-year calendar.
-  // Equal or shorter calendar leaves real spans (semesters 3-8 -> 3 years) on
-  // the heading path. When there are no numbered headings, fall through so
-  // seasonal text can still lift truncated calendar rows.
-  if (headed) {
-    const headedYears = headed.countedYears ?? 0;
-    const calendarLonger =
-      isReliableCount(byTerms) &&
-      byTerms.unit === "calendar" &&
-      (byTerms.countedYears ?? 0) > headedYears;
-    const seasonalLonger = !!seasonal && (seasonal.countedYears ?? 0) > headedYears;
-    if (!calendarLonger && !seasonalLonger) {
-      return withHigherPrintedYear(
-        {
-          ...byTerms,
-          ...headed,
-          confidence: "high",
-          source: "terms",
-          creditConversion: null,
-        },
-        printedYear,
-      );
-    }
-    if (calendarLonger) return withHigherPrintedYear(byTerms, printedYear);
-    // seasonalLonger: fall through to the seasonal return below
-  }
-  // Seasonal Fall/Spring headings in the OCR text: use when they span more
-  // academic years than the (often truncated) subject-row calendar terms, or
-  // when the rows have no usable term count.
-  if (
-    seasonal &&
-    ((seasonal.countedYears ?? 0) > (byTerms.countedYears ?? 0) || !isReliableCount(byTerms))
-  ) {
-    return {
-      ...byTerms,
-      ...seasonal,
-      confidence: "medium",
-      source: "terms",
-      creditConversion: null,
-    };
-  }
-  if (isReliableCount(byTerms)) return withHigherPrintedYear(byTerms, printedYear);
-  const credits = ctx.creditTotalOverride ?? byTerms.creditTotal;
-  const conversion = creditsToYears(credits, detectCreditSystem(rows, ctx));
-  if (!conversion) return byTerms;
-  return {
-    ...byTerms,
-    countedYears: conversion.years,
-    unit: null,
-    confidence: "medium",
-    method: `${conversion.label.charAt(0).toLowerCase()}${conversion.label.slice(1)}; ${byTerms.method}`,
-    source: "credits",
-    creditConversion: conversion,
-  };
-}
 
 /** Count programme length from the printed years / semesters only. */
 function countFromTerms(rows: readonly ExtractedSubjectRow[]): DurationCount {
@@ -1049,8 +877,14 @@ function countFromTerms(rows: readonly ExtractedSubjectRow[]): DurationCount {
   };
 }
 
+/**
+ * Gate 1 / Transcript data may use this count when it came from the detector
+ * (high) or a credit conversion (flagged in the UI). A conflict or a null
+ * count is not reliable.
+ */
 export function isReliableCount(c: DurationCount): boolean {
-  return c.countedYears != null && c.confidence !== "low";
+  if (c.countedYears == null || c.confidence === "low" || c.conflict) return false;
+  return c.confidence === "high" || c.source === "credits";
 }
 
 /** Credit context of one qualification (country, transcript texts, assessor credit total). */

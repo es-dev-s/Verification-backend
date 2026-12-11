@@ -8,6 +8,7 @@ import type {
   SubjectMatch,
   TierOutcome,
 } from "./schemas.js";
+import { applyLabelsFromFinalScore } from "./scoreLabels.js";
 
 export type ScoreInput = {
   matches: SubjectMatch[];
@@ -60,6 +61,13 @@ export type ScoreResult = {
   gateDowngraded: boolean;
   /** True when the cap came from the qualification route (Step 1 routing). */
   routeCapped: boolean;
+  /**
+   * Related-field mismatch penalty (percentage points subtracted). Absent
+   * when the occupation matches the confirmed field or no penalty applies.
+   */
+  fieldMismatchPenalty?: number;
+  /** e.g. "Field of study is Electrical, not Electronics". */
+  fieldMismatchReason?: string;
 };
 
 /** Step 1 qualification check result (see qualificationCheck.ts). */
@@ -143,21 +151,6 @@ function combineDetermination(
     : "not_verified";
 }
 
-function mapConfidence(
-  determination: Determination,
-  boost: boolean,
-): ConfidenceLevel | null {
-  if (determination === "verified_no_risk") {
-    return assessConfig.confidence.verified_no_risk;
-  }
-  if (determination === "conditional") {
-    return boost
-      ? assessConfig.confidence.conditionalWithBoost
-      : assessConfig.confidence.conditional;
-  }
-  return null;
-}
-
 /**
  * Coverage % for ranking: blends matched/total with an absolute matched count
  * (see assessConfig.coverage) so tiny denominators do not dominate.
@@ -225,13 +218,6 @@ export function computeConfidenceScore(input: {
   if (input.workExperienceBoost) score += 4;
   score = Math.min(align.scoreCap, Math.max(0, score));
   return Math.round(score * 10) / 10;
-}
-
-function labelFromScore(score: number): ConfidenceLevel | null {
-  if (score >= 78) return "high";
-  if (score >= 52) return "medium";
-  if (score >= 35) return "low";
-  return null;
 }
 
 /**
@@ -321,17 +307,8 @@ export function scoreAssessment(input: ScoreInput): ScoreResult {
     completionYear: input.completionYear,
   });
 
-  // Prefer determination-based label when recommended; otherwise derive from score
-  const confidence = recommended
-    ? mapConfidence(determination, workExperienceBoost)
-    : labelFromScore(confidenceScore);
-
-  // Surface as no_match when not recommended
-  const finalDetermination: Determination = recommended
-    ? determination
-    : "no_match";
-
-  return {
+  // Labels from FINAL score (Bug D); tier table only supplies downgrade flags.
+  const labeled = applyLabelsFromFinalScore({
     foundationalMatched,
     foundationalExpected,
     foundationalPct,
@@ -341,17 +318,25 @@ export function scoreAssessment(input: ScoreInput): ScoreResult {
     tier1Outcome,
     tier2Outcome,
     tier3GateMet,
-    determination: finalDetermination,
+    determination,
     recommended,
-    confidence: recommended ? confidence : null,
+    confidence: null,
     confidenceScore,
     capstoneApplies: applyCapstone,
-    anzscoCode: recommended ? rubric.anzscoCode : null,
-    title: recommended ? rubric.title : null,
+    anzscoCode: null,
+    title: null,
     qualificationNotes: [...(input.qualificationCheck?.notes ?? [])],
     qualificationCapped,
     bandDetermination: determination,
     gateDowngraded,
+    routeCapped: qualificationCapped && Boolean(input.qualificationCheck?.routeCapped),
+  });
+
+  return {
+    ...labeled,
+    anzscoCode: labeled.recommended ? rubric.anzscoCode : null,
+    title: labeled.recommended ? rubric.title : null,
+    gateDowngraded: gateDowngraded || labeled.gateDowngraded,
     routeCapped: qualificationCapped && Boolean(input.qualificationCheck?.routeCapped),
   };
 }

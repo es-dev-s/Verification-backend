@@ -1,7 +1,11 @@
 import { config } from "../config.js";
 import { prisma } from "../lib/prisma.js";
 import { LATERAL_FIELD, priorStudyDocumentIds } from "../assess/lateralEntry.js";
-import { generateJsonGroq, loadGroqKeys } from "../lib/groqClient.js";
+import { detectProgrammeDuration } from "../assess/detectProgrammeDuration.js";
+import {
+  formatGroqErrorForLog,
+  loadGroqKeys,
+} from "../lib/groqClient.js";
 import { acquireParseSlot } from "../lib/rateLimit.js";
 import { degreeReaderWindow } from "../parse/degreeReaderText.js";
 import {
@@ -12,7 +16,6 @@ import {
 import {
   guessEngineeringRelated,
   heuristicsCvEducationEntries,
-  heuristicsEducationMulti,
   heuristicsExperienceFromText,
 } from "../parse/heuristics.js";
 import { rolesFromDurationLayout, withLlmDomainMatch } from "../parse/cvRoleLayout.js";
@@ -26,7 +29,12 @@ import {
   educationResultFlags,
   type LevelMismatch,
 } from "../parse/levelMismatch.js";
-import { resolveLevelSources } from "../parse/levelSources.js";
+import { readLevelEducation } from "../parse/levelEducationRead.js";
+import {
+  educationResultReadMeta,
+  saveEducationReadMeta,
+  type EducationReadMeta,
+} from "../assess/readMeta.js";
 import {
   cvEducationSystemPrompt,
   educationMultiSystemPrompt,
@@ -34,7 +42,6 @@ import {
 } from "../parse/prompts.js";
 import {
   cvEducationExtractSchema,
-  educationMultiExtractSchema,
   experienceExtractSchema,
   type CvEducationEntry,
   type DegreeLevelLabel,
@@ -43,6 +50,13 @@ import {
   type PerSourceEducation,
 } from "../parse/schemas.js";
 import { correctOcrEducationText } from "../parse/ocrCorrect.js";
+import {
+  EDUCATION_GROQ_RETRY_DELAYS_MS,
+  educationFileHash,
+  educationRequestTimeoutMs,
+  imageNeedsOcr,
+} from "../parse/educationGroq.js";
+import { readImageWithOcr } from "./extract.js";
 import {
   clientNameFromCvText,
   saveClientName,
@@ -53,12 +67,34 @@ import {
   sanitizeExtractedLabel,
 } from "../parse/sanitizeExtracted.js";
 
+async function ocrImageBeforeRead<
+  T extends {
+    id: string;
+    caseId: string;
+    type: string;
+    format: "PDF" | "PNG" | "JPG" | "DOCX";
+    originalName: string;
+    text: string | null;
+    extractionMethod: string | null;
+    sha256: string;
+  },
+>(doc: T): Promise<T> {
+  if (!imageNeedsOcr(doc)) return doc;
+  console.log(
+    `[parse/education] image doc=${doc.id} sha256=${doc.sha256} — OCR before Groq`,
+  );
+  const text = await readImageWithOcr(doc);
+  if (!text?.trim()) return doc;
+  return { ...doc, text, extractionMethod: "ocr" };
+}
+
 /**
  * Parse every education entry on a CV, each tagged with a degreeLevel guess.
  * Does not filter by case.selectedDegreeLevels — callers do that.
  */
 export async function parseCvEducationEntries(
   cvText: string,
+  opts?: { sha256?: string | null; timeoutMs?: number },
 ): Promise<{ entries: CvEducationEntry[]; fallback: boolean; geminiRaw: unknown }> {
   const cleaned = correctOcrEducationText(cvText.slice(0, 20_000), "cv").text;
   let data: unknown;
@@ -73,12 +109,14 @@ export async function parseCvEducationEntries(
       responseSchema: cvEducationExtractSchema,
       mergeParts: mergeCvEducationParts,
       maxTokens: 3072,
+      requestTimeoutMs: opts?.timeoutMs,
+      retryDelaysMs: EDUCATION_GROQ_RETRY_DELAYS_MS,
+      retryTimeout: true,
     });
     data = out.data;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     console.warn(
-      `[parse/cv-education] Groq failed (${message}) — heuristics fallback`,
+      `[parse/cv-education] Groq failed (${formatGroqErrorForLog(err, opts?.sha256)}) — heuristics fallback`,
     );
     data = heuristicsCvEducationEntries(cleaned);
     fallback = true;
@@ -174,6 +212,9 @@ export async function parseEducation(
   );
   const cvDoc = docs.find((d) => d.type === "CV");
   const levelDocs = docs.filter((d) => d.type !== "CV" && !priorStudy.has(d.id));
+  const preparedLevels = [];
+  for (const doc of levelDocs) preparedLevels.push(await ocrImageBeforeRead(doc));
+  const preparedCv = cvDoc ? await ocrImageBeforeRead(cvDoc) : null;
 
   if (!cvDoc && !levelDocs.length) {
     return {
@@ -189,7 +230,7 @@ export async function parseEducation(
     };
   }
 
-  const labeled = levelDocs
+  const labeled = preparedLevels
     .map((doc) => {
       const raw = (doc.text ?? "").trim();
       if (!raw) return null;
@@ -208,6 +249,7 @@ export async function parseEducation(
   let geminiMeta: { keyUsed?: string; modelUsed?: string } = {};
   let cvGeminiRaw: unknown = null;
   let levelMismatches: LevelMismatch[] = [];
+  let educationMeta: EducationReadMeta | null = null;
 
   // Transcript / certificate — one Groq call on the opening and closing pages.
   // Subject lines stay on the parallel multi-key extract.
@@ -227,61 +269,50 @@ export async function parseEducation(
       `Each source below is the opening and the closing of that file. ` +
       `The unit list in the middle is omitted. A unit line is not a degree title.`;
 
-    try {
-      const keys = loadGroqKeys();
-      const apiKey = keys[0];
-      if (!apiKey) {
-        throw new Error("Groq is not configured (set GROQ_API_KEY / GROQ_API_KEY_1..N)");
-      }
-      const out = await generateJsonGroq(
-        `${header}\n\n${bodyText}`,
-        educationMultiSystemPrompt(),
-        {
-          apiKey,
-          maxTokens: 2048,
-          responseSchema: educationMultiExtractSchema,
-        },
-      );
-      data = out.data;
-      geminiMeta = { keyUsed: out.keyUsed, modelUsed: out.modelUsed };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[parse/education/${degreeLevel}] Groq failed (${message}) — heuristics fallback`,
-      );
-      data = heuristicsEducationMulti(labeled) as unknown as Record<
-        string,
-        unknown
-      >;
-      fallback = true;
-    }
-
-    const resolved = resolveLevelSources({
+    const keys = loadGroqKeys();
+    const fileHash = educationFileHash(preparedLevels);
+    const requestTimeoutMs = educationRequestTimeoutMs(preparedLevels);
+    console.log(
+      `[parse/education/${degreeLevel}] groq timeoutMs=${requestTimeoutMs} sha256=${fileHash ?? "n/a"} keys=${keys.length} retries=1`,
+    );
+    const resolved = await readLevelEducation({
       labeled,
-      data,
       degreeLevel,
-      groqFailed: fallback,
+      prompt: `${header}\n\n${bodyText}`,
+      systemPrompt: educationMultiSystemPrompt(),
+      keys,
+      requestTimeoutMs,
+      retryDelayMs: EDUCATION_GROQ_RETRY_DELAYS_MS[0],
+      fileHash,
     });
-    if (resolved.emptyFields) {
-      console.warn(
-        `[parse/education/${degreeLevel}] empty Groq fields — heuristics fallback`,
-      );
-    }
+    geminiMeta = resolved.geminiMeta;
     sources = resolved.sources;
     data = resolved.data;
     fallback = resolved.fallback;
     levelMismatches = resolved.levelMismatches;
+    educationMeta = resolved.meta;
+    await saveEducationReadMeta(caseId, degreeLevel, educationMeta).catch((err) =>
+      console.warn(
+        `[parse/education/${degreeLevel}] read meta not saved: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
   }
 
   // CV contribution: multi-entry parse, keep only this degreeLevel
-  if (cvDoc?.text?.trim()) {
-    const cvParsed = await parseCvEducationEntries(cvDoc.text);
+  if (preparedCv?.text?.trim()) {
+    const cvParsed = await parseCvEducationEntries(preparedCv.text, {
+      sha256: preparedCv.sha256,
+      timeoutMs: educationRequestTimeoutMs([preparedCv]),
+    });
     cvGeminiRaw = cvParsed.geminiRaw;
     if (cvParsed.fallback) fallback = true;
+    educationMeta ??= cvParsed.fallback
+      ? { source: "heuristic", rejectReason: "cv_read_failed" }
+      : { source: "llm", rejectReason: null };
     const cvExtract = pickCvEntryForLevel(cvParsed.entries, degreeLevel);
     if (cvExtract) {
       sources.push({
-        documentId: cvDoc.id,
+        documentId: preparedCv.id,
         documentType: "CV",
         extract: sanitizeEducationExtract(cvExtract),
         degreeLevel,
@@ -300,6 +331,7 @@ export async function parseEducation(
       message: `No usable education text for ${degreeLevel}`,
       geminiRaw: { levelDocs: data, cv: cvGeminiRaw },
       fallback,
+      readMeta: educationResultReadMeta(educationMeta),
     };
   }
 
@@ -315,6 +347,39 @@ export async function parseEducation(
     );
   });
   sources = alignResultCardSources(printed, levelTexts);
+  // Single source of truth: detectProgrammeDuration after extraction, before merge/cache.
+  sources = sources.map((source) => {
+    const text = levelTexts.get(source.documentId) ?? "";
+    const detected = detectProgrammeDuration(text);
+    if (detected.conflicts.length) {
+      console.info(
+        `[duration] doc=${source.documentId} conflict=${JSON.stringify(detected.conflicts)}`,
+      );
+      return {
+        ...source,
+        extract: { ...source.extract, statedDuration: null },
+      };
+    }
+    if (detected.years != null) {
+      return {
+        ...source,
+        extract: {
+          ...source.extract,
+          statedDuration: `${detected.years} years`,
+        },
+      };
+    }
+    // Bypass LLM/heuristic statedDuration guesses when the detector found nothing.
+    if (source.extract.statedDuration?.trim()) {
+      console.info(
+        `[duration] doc=${source.documentId} bypassing extract stated=${source.extract.statedDuration}`,
+      );
+    }
+    return {
+      ...source,
+      extract: { ...source.extract, statedDuration: null },
+    };
+  });
 
   const merged = mergeEducation(sources);
 
@@ -385,6 +450,7 @@ export async function parseEducation(
     levelMismatches,
     geminiRaw: { levelDocs: data, cv: cvGeminiRaw },
     fallback,
+    readMeta: educationResultReadMeta(educationMeta),
     geminiMeta,
     perSource: sources.map((s) => ({
       documentId: s.documentId,
@@ -427,9 +493,8 @@ export async function parseExperience(caseId: string) {
     data = out.data;
     geminiMeta = { keyUsed: out.keyUsed, modelUsed: out.modelUsed };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     console.warn(
-      `[parse/experience] Groq failed (${message}) — using heuristics fallback`,
+      `[parse/experience] Groq failed (${formatGroqErrorForLog(err)}) — using heuristics fallback`,
     );
     data = heuristicsExperienceFromText(cvText) as unknown as Record<
       string,

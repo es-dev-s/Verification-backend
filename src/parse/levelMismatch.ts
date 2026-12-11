@@ -32,7 +32,11 @@ export function awardLevelFromTitle(
   const t = (title ?? "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!t) return null;
   if (/\b(?:ph\.?\s?d|doctor\s+of|doctorate)\b/.test(t)) return "phd";
-  if (/\b(?:master|masters|master's|m\.?\s?sc|m\.?\s?eng|m\.?\s?tech|mba|mphil)\b/.test(t)) {
+  if (
+    /\b(?:master|masters|master's|m\.?\s?sc|m\.?\s?eng|m\.?\s?tech|m\.?\s?e\.?|mba|mphil)\b/.test(
+      t,
+    )
+  ) {
     return "master";
   }
   if (
@@ -43,8 +47,15 @@ export function awardLevelFromTitle(
   // Graduate / postgraduate diplomas and certificates sit above a bachelor: no level guess.
   if (/\b(?:post\s*-?\s*graduate|graduate)\s+(?:diploma|certificate)\b/.test(t)) return null;
   if (/\badv(?:anced|\.)?\s+dip(?:loma|\.)?\b/.test(t)) return "advanced_diploma";
-  if (/\bdiploma\b/.test(t)) return "diploma";
-  if (/\bcertificate\b|\bcert\.?\s*(?:iv|iii|ii|i)\b/.test(t)) return "certificate";
+  // Diploma / DAE beat a document-name "Certificate" in the same string.
+  if (/\bdiploma\b|\bdae\b/.test(t)) return "diploma";
+  // Award Certificate only (Certificate I–IV / in|of), not "Detailed Marks Certificate".
+  if (
+    /\b(?:national\s+)?cert(?:ificate)?\.?\s*(?:iv|iii|ii|i|[1-4])\b/.test(t) ||
+    /\b(?:national\s+)?cert(?:ificate)?\.?\s+(?:in|of)\b/.test(t)
+  ) {
+    return "certificate";
+  }
   return null;
 }
 

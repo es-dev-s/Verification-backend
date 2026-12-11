@@ -13,6 +13,7 @@ import { deleteBlob } from "../lib/blob.js";
 import { CLIENT_NAME_FIELD } from "../lib/clientName.js";
 import { FIELD_OF_STUDY_FIELD } from "../assess/awardDetails.js";
 import { caseBusinessDegree } from "../assess/businessDegree.js";
+import { durationUnknownOfResult } from "../assess/durationUncertain.js";
 import { prisma } from "../lib/prisma.js";
 import { getExtractQueue, getOcrQueue, ocrJobId } from "../lib/queues.js";
 import { withCurrentScoring } from "../risk/scoreRisk.js";
@@ -185,8 +186,16 @@ export const clientRoutes: FastifyPluginAsync = async (app) => {
             ? risk.overallPct
             : null,
         documentCount: c.documents.length,
-        manualReview: Boolean(businessDegree),
+        manualReview: Boolean(
+          businessDegree ||
+            (json as { gate1?: { durationUncertain?: { reasonCode?: string } | null } } | null)?.gate1
+              ?.durationUncertain?.reasonCode === "DURATION_UNCERTAIN" ||
+            durationUnknownOfResult(json),
+        ),
         businessDegree,
+        durationUncertain:
+          (json as { gate1?: { durationUncertain?: unknown } } | null)?.gate1?.durationUncertain ?? null,
+        durationUnknown: durationUnknownOfResult(json),
         verification: verificationOf(review?.status),
         reviewStatus: review?.status ?? null,
         reviewComment: snippet(review?.comment),

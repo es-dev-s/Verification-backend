@@ -16,6 +16,7 @@ import {
   type VocationalUnitMatch,
 } from "./schemas.js";
 import type { QualificationCheckResult, ScoreResult } from "./score.js";
+import { applyLabelsFromFinalScore } from "./scoreLabels.js";
 
 /**
  * Vocational (unit-code) scorer, driven entirely by the rubric file
@@ -569,7 +570,7 @@ export function scoreVocational(input: {
       : {}),
   };
 
-  const scored: ScoreResult = {
+  const scored = applyLabelsFromFinalScore({
     foundationalMatched,
     foundationalExpected: foundationalTotal,
     foundationalPct,
@@ -579,20 +580,28 @@ export function scoreVocational(input: {
     tier1Outcome: tier1Band,
     tier2Outcome: band,
     tier3GateMet: false,
-    determination: recommended ? determination : "no_match",
+    determination,
     recommended,
-    confidence: recommended
-      ? confidenceLabel(determination, confidenceScore, input.workExperienceBoost, true)
-      : null,
+    confidence: null,
     confidenceScore,
     capstoneApplies: false,
-    anzscoCode: recommended ? occ.anzsco : null,
-    title: recommended ? occ.title : null,
+    anzscoCode: null,
+    title: null,
     qualificationNotes,
     qualificationCapped: capped,
     bandDetermination: determination,
     gateDowngraded: false,
     routeCapped: capped && !capQualification && Boolean(input.qualificationCheck?.routeCapped),
+  });
+  return {
+    rubric,
+    scored: {
+      ...scored,
+      anzscoCode: scored.recommended ? occ.anzsco : null,
+      title: scored.recommended ? occ.title : null,
+    },
+    matches,
+    unmatched,
+    detail,
   };
-  return { rubric, scored, matches, unmatched, detail };
 }

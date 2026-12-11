@@ -16,6 +16,8 @@ export type QualificationInfo = {
   institution?: string | null;
   /** Field of study (Upload & details); added to the title for the engineering signal. */
   fieldOfStudy?: string | null;
+  /** Shared list id for the field of study (plain text stays in fieldOfStudy). */
+  fieldOfStudyId?: string | null;
   /** Award level chosen by the assessor (null = detect from the title). */
   awardOverride?: Gate1AwardLevel | null;
   /** Counted duration entered by the assessor (Transcript data / Verify details). */

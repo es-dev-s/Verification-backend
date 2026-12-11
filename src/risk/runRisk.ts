@@ -147,7 +147,7 @@ export async function runRiskAssessment(
     throw new Error("Run ANZSCO assessment before risk analysis.");
   }
 
-  const assessment = caseRow.assessment.resultJson as StoredAssessment;
+  const assessment = caseRow.assessment.resultJson as unknown as StoredAssessment;
   const candidate = findCandidate(assessment, opts.anzscoCode);
   if (!candidate) {
     throw new Error(
@@ -242,7 +242,7 @@ export async function getStoredRisk(
 ): Promise<RiskAssessmentResult | null> {
   const row = await prisma.assessment.findUnique({ where: { caseId } });
   if (!row?.resultJson) return null;
-  const json = row.resultJson as StoredAssessment;
+  const json = row.resultJson as unknown as StoredAssessment;
   if (!json.risk) return null;
   return withCurrentScoring({
     ...json.risk,
@@ -258,7 +258,7 @@ export async function patchRiskCompetence(
   if (!row?.resultJson) {
     throw new Error("No assessment found.");
   }
-  const assessment = row.resultJson as StoredAssessment;
+  const assessment = row.resultJson as unknown as StoredAssessment;
   if (!assessment.risk) {
     throw new Error("No risk result yet. Run risk analysis first.");
   }

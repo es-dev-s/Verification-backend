@@ -3,6 +3,7 @@ import { z } from "zod";
 import { assessCase, checkOccupationForCase } from "../assess/assessCase.js";
 import { prisma } from "../lib/prisma.js";
 import { businessDegreeOfResult } from "./businessDegree.js";
+import { durationUnknownOfResult } from "./durationUncertain.js";
 import { emAnswersSchema } from "./engineeringManager.js";
 import { engineeringManagerForCase, saveEngineeringManagerAnswers } from "./engineeringManagerStore.js";
 import {
@@ -47,6 +48,8 @@ const assessRunBody = z.object({
   manualOccupation: z.string().trim().max(120).nullable().optional(),
   /** After a check: lock this ANZSCO even when Gate 1 is open (User-selected). */
   continueOccupation: z.string().trim().max(120).nullable().optional(),
+  /** Verify details: programme duration could not be read — manual review. */
+  durationManualReview: z.boolean().optional(),
 });
 
 /** Assessor check of one ANZSCO (read-only). */
@@ -88,6 +91,8 @@ export const assessRoutes: FastifyPluginAsync = async (app) => {
       const saved = await prisma.assessment.findUnique({ where: { caseId: id }, select: { resultJson: true } });
       const business = businessDegreeOfResult(saved?.resultJson);
       if (business) return reply.code(409).send({ error: business.reason });
+      const durationUnknown = durationUnknownOfResult(saved?.resultJson);
+      if (durationUnknown) return reply.code(409).send({ error: durationUnknown.reasonMessage });
     }
     if (occupationPick !== undefined) {
       if (occupationPick === null || occupationPick === "") {
@@ -127,8 +132,10 @@ export const assessRoutes: FastifyPluginAsync = async (app) => {
           body.rescore ||
             body.force ||
             body.manualOccupation !== undefined ||
-            body.continueOccupation !== undefined,
+            body.continueOccupation !== undefined ||
+            body.durationManualReview,
         ),
+        durationManualReview: body.durationManualReview,
       });
       return result;
     } catch (err) {

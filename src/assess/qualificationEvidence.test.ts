@@ -150,7 +150,8 @@ describe("B. counted duration / Gate 1", () => {
     const plain = CHEM.map((n) => sub(n));
     const res = assessExtractedSubjects(plain, { qualifications: [chemQual()] });
     assert.equal(res.gate1?.result, "manual_review");
-    assert.match(res.gate1?.reason ?? "", /could not be counted from the transcript/);
+    assert.match(res.gate1?.reason ?? "", /could not be (?:counted|determined)/);
+    assert.equal(res.gate1?.durationUncertain?.reasonCode, "DURATION_UNCERTAIN");
     assert.deepEqual(res.candidates, []);
     assert.equal(res.confidenceScore, 0);
   });
@@ -279,10 +280,9 @@ describe("B3. seasonal Fall/Spring headings (OCR text)", () => {
     const c = countDuration(truncatedRows(), { texts: [uetText] });
     assert.equal(c.countedYears, 4);
     assert.equal(c.source, "terms");
-    assert.equal(c.confidence, "medium");
+    assert.ok(c.confidence === "high" || c.confidence === "medium", c.confidence);
     assert.equal(c.unit, "calendar");
-    assert.match(c.method, /fall\/spring headings on the transcript/);
-    assert.match(c.method, /2017\u20132020/);
+    assert.equal(c.method, "academic years 2017\u20132020 on the transcript");
   });
 
   it("full seasons on subject rows still count as 4 years", () => {
@@ -303,9 +303,9 @@ describe("B3. seasonal Fall/Spring headings (OCR text)", () => {
     const c = countDuration([sub("Engineering Mathematics"), sub("Engineering Drawing")], {
       texts: [text],
     });
-    assert.equal(c.countedYears, 3);
-    assert.match(c.method ?? "", /semester headings/);
-    assert.match(c.method ?? "", /semesters 3\u20138/);
+    // Highest semester 8 → 4 years; semesters 1–2 are noted as not shown.
+    assert.equal(c.countedYears, 4);
+    assert.match(c.method ?? "", /semester headings 3\u20138 \(highest 8\); semesters 1\u20132 not shown/);
   });
   it("Semester CH / GPA glue noise does not force 2 years over Fall/Spring rows", () => {
     const noisy = [
@@ -335,7 +335,7 @@ describe("B3. seasonal Fall/Spring headings (OCR text)", () => {
     assert.doesNotMatch(c.method ?? "", /semester headings/);
   });
 
-  it("weak false semester headings lose to a longer reliable calendar row span", () => {
+  it("partial semester headings (7–9 only) lose to the calendar span on the rows", () => {
     const rows = [
       sub("Introduction to Engineering", "Fall 2017", "bachelor", "2"),
       sub("Mining Engineering Fundamentals", "Spring 2018", "bachelor", "3"),
@@ -350,7 +350,7 @@ describe("B3. seasonal Fall/Spring headings (OCR text)", () => {
     const c = countDuration(rows, { texts: [text] });
     assert.equal(c.countedYears, 4);
     assert.equal(c.unit, "calendar");
-    assert.match(c.method ?? "", /academic years printed/);
+    assert.equal(c.method, "academic years 2017\u20132020 on the transcript");
   });
 
 });

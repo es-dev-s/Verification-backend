@@ -22,3 +22,12 @@ export function decideExtractStep(result: {
   if (result.ok && (result.raw_text ?? "").trim()) return "text";
   return "fail";
 }
+
+/**
+ * Older extractor builds only expose /extract-text. When the fast route is
+ * missing (HTTP 404), the worker should fall back instead of failing the doc.
+ */
+export function isMissingFastExtractRoute(error: string | null | undefined): boolean {
+  if (!error) return false;
+  return /extractor http 404/i.test(error) || /\/extract-text-fast\b.*\b404\b/i.test(error);
+}

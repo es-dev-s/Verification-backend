@@ -60,6 +60,8 @@ const draftBody = z.object({
       }),
     )
     .optional(),
+  /** Wizard step to reopen when the case is loaded from ?case=. */
+  wizardStep: z.number().int().min(1).max(7).optional(),
 });
 
 async function upsertFieldFinals(

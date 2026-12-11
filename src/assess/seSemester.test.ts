@@ -59,11 +59,12 @@ describe("SE<n> semester labels", () => {
     assert.equal(parseTerm("Seventh Semester")?.termIndex, 7);
   });
 
-  it("rows SE3–SE8 with 148 credits → 3 years from the semesters, not the credits", () => {
+  it("rows SE3–SE8 with 148 credits → highest SE8 → 4 years from the semesters, not the credits", () => {
     const rows = seRows();
     const c = countDuration(rows.map(withTermIndex));
     assert.equal(c.creditTotal, 148);
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
+    assert.deepEqual(c.missingEarlyTerms, [1, 2]);
     assert.equal(c.source, "terms");
     assert.equal(c.creditConversion, null);
     assert.equal(c.confidence, "high");
@@ -79,7 +80,7 @@ describe("SE<n> semester labels", () => {
     assert.deepEqual(c.span, { unit: "semester", first: 1, last: 8 });
   });
 
-  it("headings 'Semester : SE3' … 'SE8' → 6 headings, 3 years", () => {
+  it("headings 'Semester : SE3' … 'SE8' → highest 8, 4 years", () => {
     const text = [3, 4, 5, 6, 7, 8]
       .map((n, i) => `${i % 2 ? "Semester SE" : n === 7 ? "SEM : SE" : "Semester : SE"}${n}\nSub.Code: Subjects Registered | Credit Grade\nPCCE${n}201 SUBJECT ${n} | 3 B`)
       .join("\n");
@@ -87,7 +88,7 @@ describe("SE<n> semester labels", () => {
     assert.equal(h.length, 6);
     assert.deepEqual(h.map((x) => x.term.termIndex), [3, 4, 5, 6, 7, 8]);
     const c = countDuration([sub("Engineering Mathematics", null), sub("Engineering Drawing", null)], { texts: [text] });
-    assert.equal(c.countedYears, 3);
+    assert.equal(c.countedYears, 4);
     assert.equal(c.source, "terms");
   });
 

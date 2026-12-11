@@ -109,16 +109,20 @@ The two fields that must be right are degreeTitle and institution. Copy them fro
 degreeTitle — the name of the award, not a subject:
 - Use a labeled award line when one is printed: Qualification, Award, Course, Program, Programme, Programme Attended, Award Granted (the award may be on the next line), Degree, Award Name, Name of the Degree, Degrees Awarded, Type of Academic Degree.
 - Copy the words after the label. Strip one leading Australian training-package code only (ICT60220, BSB50420, and the same pattern of 3–4 letters plus 5 digits). "ICT60220 Advanced Diploma of Information Technology" → "Advanced Diploma of Information Technology".
+- Document headings are not awards. Never return "Detailed Marks Certificate", "Marks Sheet", "Transcript of Records", "Statement of Marks", "Academic Record", or "Grade Sheet" as degreeTitle — strip those labels and read the real award (e.g. Diploma of Associate Engineer / DAE).
+- A title containing "Diploma" (including "Diploma of Associate Engineer" / "DAE") is a Diploma, not a Certificate. "Advanced Diploma" stays Advanced Diploma. Use Certificate only when the award itself says Certificate (Certificate I–IV / Certificate in|of).
+- Master's abbreviations must not come back null: "ME Electrical", "M.E. Electrical", "MEng", "MSc …", "MBA" are degree titles. Prefer "Master of Engineering" with the field beside it when the source prints "ME Electrical" or "Master of Engineering (Electrical)".
 - A unit code in a results table (BSBCRT611, ICTNWK546, ICTSAD612) is never the degree title. A unit name ("Apply critical thinking") is never the degree title.
 - If the source has no award line and no program name, return degreeTitle null. Do not build a title from the unit list, and do not copy the title from a different documentId.
-- Branch, Major, Specialisation, Specialization, Stream, or Department is the field of study. Append it to the award when both are printed: "BACHELOR OF TECHNOLOGY (B.Tech)" plus Branch "CIVIL ENGINEERING" → "Bachelor of Technology in Civil Engineering". If only the branch is printed and no award word (Bachelor, Master, Diploma, Certificate, Degree, B.Sc, B.Tech, B.Eng) appears anywhere in that source, return degreeTitle null.
+- Branch, Major, Specialisation, Specialization, Stream, or Department is the field of study. Append it to the award when both are printed: "BACHELOR OF TECHNOLOGY (B.Tech)" plus Branch "CIVIL ENGINEERING" → "Bachelor of Technology in Civil Engineering". If only the branch is printed and no award word (Bachelor, Master, Diploma, Certificate, Degree, B.Sc, B.Tech, B.Eng, ME, MSc, MBA) appears anywhere in that source, return degreeTitle null.
 - On a bilingual transcript, use the English text in parentheses after Program/Department and Type of Academic Degree. Drop a trailing "Pr.".
 - Keep honours in the title when printed: "Bachelor of Engineering (Honours)".
 
 institution — the body that issued this document:
 - Use a labeled line when one is printed: Institution, University, College, Institute, Issued by, Awarded by, Provider, RTO, Registered Training Organisation, Training Organisation, Name of Institution, Name of Provider. Copy the value after the label.
-- If there is no label, use the organisation in the letterhead, usually the first lines, when it is a university, institute, college, polytechnic, TAFE, or RTO. Join a name that is split over two lines ("Government College University" / "Faisalabad" → "Government College University Faisalabad").
-- Do not use a street address, a suburb, a person's name, a signature, a "seal of the University" line, or the placeholder "Name of the College".
+- If there is no label, use the organisation in the letterhead (first lines), or the footer / seal block, when it is a university, institute, college, polytechnic, TAFE, or RTO. Join a name that is split over two lines ("Government College University" / "Faisalabad" → "Government College University Faisalabad").
+- If no issuer is printed in the header, letterhead, footer, or seal text, return institution null — do not invent one.
+- Do not use a street address, a suburb, a person's name, a signature, the placeholder phrase "seal of the University", or the placeholder "Name of the College".
 - Do not use the employer from a work line. One institution per source: the issuer of this file.
 - Copy the name as printed. Do not translate it and do not shorten "Middle East Technical University" to "METU" unless only the short form is printed.
 

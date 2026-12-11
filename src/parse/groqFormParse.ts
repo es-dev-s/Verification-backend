@@ -212,6 +212,11 @@ async function runChunk(
   apiKey: GroqKey,
   responseSchema: z.ZodType,
   maxTokens: number,
+  groq?: {
+    requestTimeoutMs?: number;
+    retryDelaysMs?: number[];
+    retryTimeout?: boolean;
+  },
 ): Promise<Record<string, unknown> | null> {
   const prompt =
     `${header}\n\n` +
@@ -227,7 +232,9 @@ async function runChunk(
       {
         apiKey,
         maxTokens,
-        requestTimeoutMs: assessConfig.extractRequestTimeoutMs,
+        requestTimeoutMs: groq?.requestTimeoutMs ?? assessConfig.extractRequestTimeoutMs,
+        retryDelaysMs: groq?.retryDelaysMs,
+        retryTimeout: groq?.retryTimeout,
         responseSchema,
       },
     );
@@ -259,10 +266,19 @@ export async function generateJsonGroqSplit(opts: {
    * no part can be dropped and no entry is cut between parts.
    */
   splitAcrossKeys?: boolean;
+  /** Education reads: longer timeout and one timeout/5xx/429 retry. */
+  requestTimeoutMs?: number;
+  retryDelaysMs?: number[];
+  retryTimeout?: boolean;
 }): Promise<GroqFormParseResult> {
   if (!groqIsConfigured()) {
     throw new Error("Groq is not configured (set GROQ_API_KEY / GROQ_API_KEY_1..N)");
   }
+  const groq = {
+    requestTimeoutMs: opts.requestTimeoutMs,
+    retryDelaysMs: opts.retryDelaysMs,
+    retryTimeout: opts.retryTimeout,
+  };
   const keys = loadGroqKeys();
   if (!keys.length) {
     throw new Error("No Groq API keys available");
@@ -272,7 +288,17 @@ export async function generateJsonGroqSplit(opts: {
     const body = opts.bodyText.trim();
     if (!body) throw new Error("No text to parse");
     for (const key of keys) {
-      const part = await runChunk(body, 0, 1, opts.header, opts.systemPrompt, key, opts.responseSchema, opts.maxTokens ?? 3072);
+      const part = await runChunk(
+        body,
+        0,
+        1,
+        opts.header,
+        opts.systemPrompt,
+        key,
+        opts.responseSchema,
+        opts.maxTokens ?? 3072,
+        groq,
+      );
       if (!part) continue;
       const data = opts.mergeParts([part]);
       const checked = opts.responseSchema.safeParse(data);
@@ -313,6 +339,7 @@ export async function generateJsonGroqSplit(opts: {
         key,
         opts.responseSchema,
         opts.maxTokens ?? 3072,
+        groq,
       ),
     ),
   );

@@ -221,7 +221,7 @@ describe("Continue with this ANZSCO", () => {
   const draftsperson = resolveManualOccupation("312311");
   assert.ok(draftsperson.ok);
 
-  it("locks the occupation when Gate 1 is open and labels it User-selected", () => {
+  it("labels Continue as User-selected without collapsing the scored list", () => {
     const r = assessExtractedSubjects(ENG, {
       qualifications: OPEN_MECH,
       manualSelection: { ...mech.selection, source: "user" },
@@ -230,10 +230,9 @@ describe("Continue with this ANZSCO", () => {
     assert.equal(r.gate1?.result, "open");
     assert.equal(r.assessorSelected?.source, "user");
     assert.equal(r.assessorSelected?.anzscoCode, "233512");
-    assert.deepEqual(
-      (r.candidates ?? []).map((c) => c.anzscoCode),
-      ["233512"],
-    );
+    const codes = (r.candidates ?? []).map((c) => c.anzscoCode.replace(/\s+/g, ""));
+    assert.ok(codes.includes("233512"));
+    assert.ok(codes.length > 1, "Issue 5: Continue keeps full occupation scores");
   });
 
   it("sends Continue on a closed track to manual intervention", () => {

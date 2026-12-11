@@ -132,6 +132,28 @@ describe("awardLevelOf (Honours, certificate, AQF level)", () => {
     );
   });
 
+  it("maps DAE / Diploma of Associate Engineer to Diploma (AQF 5), not Certificate", () => {
+    assert.deepEqual(
+      awardLevelOf({ level: "unknown", title: "Diploma of Associate Engineer" }),
+      { award: "diploma", aqfLevel: 5 },
+    );
+    assert.deepEqual(
+      awardLevelOf({ level: "unknown", title: "DAE Electrical Technology" }),
+      { award: "diploma", aqfLevel: 5 },
+    );
+    assert.deepEqual(
+      awardLevelOf({
+        level: "unknown",
+        title: "Diploma of Associate Engineer Detailed Marks Certificate",
+      }),
+      { award: "diploma", aqfLevel: 5 },
+    );
+    assert.deepEqual(
+      awardLevelOf({ level: "unknown", title: "Detailed Marks Certificate" }),
+      { award: "unknown", aqfLevel: null },
+    );
+  });
+
   it("assessor awardOverride still wins over diploma title", () => {
     assert.deepEqual(
       awardLevelOf({
@@ -188,7 +210,7 @@ describe("Rule 2: business degree", () => {
       { title: "Bachelor of Business Administration", field: null, keyword: "Business Administration" },
     );
     assert.match(g.businessDegree!.reason, /manual review, not automatic scoring/);
-    assert.match(g.reason, /business degree/);
+    assert.match(g.reason, /non-engineering degree \(Business\)/i);
     const res = assessExtractedSubjects(BUSINESS.map((n) => sub(n)), { qualifications: [bba] });
     assert.equal(res.gate1?.result, "manual_review");
     assert.deepEqual(res.candidates ?? [], []);
@@ -640,14 +662,15 @@ describe("duration comes only from Transcript data", () => {
   it("no years, semesters or credits and nothing entered → manual review", () => {
     const g = gate([{ level: "bachelor", title: "Bachelor of Engineering" }], engRows());
     assert.equal(g.result, "manual_review");
-    assert.match(g.reason, /could not be counted from the transcript and was not entered in Transcript data/);
+    assert.match(g.reason, /could not be (?:counted|determined)(?: confidently)? from the transcript and was not entered in Transcript data/);
+    assert.equal(g.durationUncertain?.reasonCode, "DURATION_UNCERTAIN");
     assert.equal(g.qualifications[0]!.durationSource, "none");
   });
 
   it("nothing to count but entered by the assessor → used", () => {
     const g = gate([{ level: "bachelor", title: "Bachelor of Engineering", countedYearsOverride: 4 }], engRows());
     assert.equal(g.rule, 3);
-    assert.equal(g.qualifications[0]!.durationSource, "counted");
+    assert.equal(g.qualifications[0]!.durationSource, "manual");
   });
 
   it("counted from printed semesters when nothing is entered", () => {
