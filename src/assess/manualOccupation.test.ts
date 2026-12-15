@@ -200,6 +200,25 @@ describe("assessor-selected occupation (Gate 1 manual review)", () => {
     assert.equal(riskGateBlockReason(r), null);
   });
 
+  it("keeps a checked, user-selected occupation available for Risk when outside the shortlist", () => {
+    const aeronautical = resolveManualOccupation("aeronautical-engineer");
+    assert.ok(aeronautical.ok);
+    const r = assessExtractedSubjects(ENG, {
+      qualifications: OPEN,
+      manualSelection: { ...aeronautical.selection, source: "user" },
+      userSelectedContinue: true,
+    });
+    assert.equal(r.assessorSelected?.occupationId, "aeronautical-engineer");
+    assert.ok(
+      r.candidates?.some(
+        (candidate) =>
+          candidate.anzscoCode === aeronautical.selection.anzscoCode &&
+          candidate.title === aeronautical.selection.title,
+      ),
+      "the selected occupation must be included so Risk can resolve it",
+    );
+  });
+
   it("is ignored when Gate 1 is open (normal routed run)", () => {
     const r = assessExtractedSubjects(ENG, { qualifications: OPEN, manualSelection: mech.selection });
     assert.equal(r.gate1?.result, "open");

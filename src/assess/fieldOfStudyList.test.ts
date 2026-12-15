@@ -77,6 +77,32 @@ describe("field-of-study shared list", () => {
     }
   });
 
+  it("maps Software Engineering, Electronics & Telecommunications, and Biotechnology/Biochemical", () => {
+    for (const text of ["Software Engineering", "Software Engineer"]) {
+      assert.equal(matchStudyFieldText(text)?.id, "software_engineering", text);
+    }
+    for (const text of [
+      "Electronics and Telecommunications",
+      "Electronics & Telecommunication Engineering",
+      "Electronic and Telecommunication Engineering",
+    ]) {
+      assert.equal(matchStudyFieldText(text)?.id, "electronics_telecommunications", text);
+    }
+    for (const text of [
+      "Biotechnology",
+      "Biochemical Engineering",
+      "Biotechnology/Biochemical",
+    ]) {
+      assert.equal(matchStudyFieldText(text)?.id, "biotechnology_biochemical", text);
+    }
+
+    assert.deepEqual(studyFieldById("software_engineering")?.matchingAnzsco, ["233914"]);
+    assert.equal(studyFieldById("software_engineering")?.matchedTitle, "Engineering Technologist");
+    assert.deepEqual(studyFieldById("electronics_telecommunications")?.matchingAnzsco, ["233411", "263311"]);
+    assert.deepEqual(studyFieldById("biotechnology_biochemical")?.matchingAnzsco, ["233111"]);
+    assert.equal(studyFieldById("biotechnology_biochemical")?.matchedTitle, "Chemical Engineer");
+  });
+
   it("migrates clear free text; unclear text becomes Others", () => {
     assert.equal(resolveStudyField({ fieldOfStudy: "Civil Engineering" }).id, "civil");
     assert.equal(resolveStudyField({ fieldOfStudy: "Basket Weaving Arts" }).id, "others");

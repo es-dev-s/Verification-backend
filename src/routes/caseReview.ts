@@ -7,7 +7,7 @@ import { caseBusinessDegree } from "../assess/businessDegree.js";
 import { durationUnknownOfResult } from "../assess/durationUncertain.js";
 
 /**
- * Step 6 — manual approve / reject decision for a case (the case is the client).
+ * Step 7 — manual approve / reject decision for a case (the case is the client).
  * One row per case; saving again overwrites the decision and its timestamp.
  */
 
