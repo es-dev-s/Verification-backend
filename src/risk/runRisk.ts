@@ -28,15 +28,24 @@ type StoredAssessment = AssessmentResult & {
   risk?: RiskAssessmentResult;
 };
 
-function findCandidate(assessment: AssessmentResult, anzscoCode: string) {
+function findCandidate(
+  assessment: AssessmentResult,
+  anzscoCode: string,
+  title?: string,
+) {
   const code = anzscoCode.replace(/\s+/g, "");
-  const fromList = assessment.candidates?.find(
+  const matches = assessment.candidates?.filter(
     (c) => c.anzscoCode.replace(/\s+/g, "") === code,
   );
+  const fromList = title
+    ? matches?.find((c) => c.title === title) ??
+      (matches?.length === 1 ? matches[0] : undefined)
+    : matches?.[0];
   if (fromList) return fromList;
   if (
     assessment.anzscoCode &&
-    assessment.anzscoCode.replace(/\s+/g, "") === code
+    assessment.anzscoCode.replace(/\s+/g, "") === code &&
+    (!title || assessment.title === title)
   ) {
     return {
       anzscoCode: assessment.anzscoCode,
@@ -148,7 +157,7 @@ export async function runRiskAssessment(
   }
 
   const assessment = caseRow.assessment.resultJson as unknown as StoredAssessment;
-  const candidate = findCandidate(assessment, opts.anzscoCode);
+  const candidate = findCandidate(assessment, opts.anzscoCode, opts.title);
   if (!candidate) {
     throw new Error(
       `ANZSCO ${opts.anzscoCode} was not found in the assessment candidates.`,

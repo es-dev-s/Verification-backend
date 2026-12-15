@@ -18,6 +18,7 @@ import { prisma } from "../lib/prisma.js";
 import { getExtractQueue, getOcrQueue, ocrJobId } from "../lib/queues.js";
 import { withCurrentScoring } from "../risk/scoreRisk.js";
 import type { RiskAssessmentResult } from "../risk/schemas.js";
+import type { WorkflowRouting } from "../assess/schemas.js";
 
 /**
  * Clients list (one row per case for this browser's client id). Read-only:
@@ -60,6 +61,7 @@ type StoredRisk = {
 type StoredAssessmentJson = {
   title?: string | null;
   risk?: StoredRisk | null;
+  workflowRouting?: WorkflowRouting;
 } | null;
 
 type ReviewRow = {
@@ -190,8 +192,10 @@ export const clientRoutes: FastifyPluginAsync = async (app) => {
           businessDegree ||
             (json as { gate1?: { durationUncertain?: { reasonCode?: string } | null } } | null)?.gate1
               ?.durationUncertain?.reasonCode === "DURATION_UNCERTAIN" ||
-            durationUnknownOfResult(json),
+            durationUnknownOfResult(json) ||
+            json?.workflowRouting?.code === "below_min_confidence",
         ),
+        workflowRouting: json?.workflowRouting ?? null,
         businessDegree,
         durationUncertain:
           (json as { gate1?: { durationUncertain?: unknown } } | null)?.gate1?.durationUncertain ?? null,

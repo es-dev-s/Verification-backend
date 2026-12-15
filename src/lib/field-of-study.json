@@ -97,6 +97,26 @@
       "aliases": ["telecommunications", "telecommunication", "telecom", "telecoms", "telecommunications engineering"]
     },
     {
+      "id": "electronics_telecommunications",
+      "label": "Electronics & Telecommunications",
+      "anzscoCodes": ["233411", "263311"],
+      "matchingAnzsco": ["233411", "263311"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Electronics Engineer / Telecommunications Engineer",
+      "aliases": [
+        "electronics and telecommunications",
+        "electronics & telecommunications",
+        "electronics and telecommunication",
+        "electronics & telecommunication",
+        "electronics and telecommunications engineering",
+        "electronics & telecommunications engineering",
+        "electronics and telecommunication engineering",
+        "electronics & telecommunication engineering",
+        "electronic and telecommunication engineering",
+        "electronics telecommunication"
+      ]
+    },
+    {
       "id": "computer_engineering",
       "label": "Computer Engineering",
       "anzscoCodes": [],
@@ -122,6 +142,15 @@
       "matchedTitle": null,
       "nonEngineering": true,
       "aliases": ["computer science", "computer sciences", "computing science", "cs", "bscs", "bs cs", "bsc cs"]
+    },
+    {
+      "id": "software_engineering",
+      "label": "Software Engineering",
+      "anzscoCodes": ["233914"],
+      "matchingAnzsco": ["233914"],
+      "relatedAnzsco": [],
+      "matchedTitle": "Engineering Technologist",
+      "aliases": ["software", "software engineering", "software engineer", "software engg"]
     },
     {
       "id": "information_technology",
@@ -177,6 +206,22 @@
       "relatedAnzsco": ["233112"],
       "matchedTitle": "Chemical Engineer",
       "aliases": ["chemical", "chemical engineering", "chemical engg"]
+    },
+    {
+      "id": "biotechnology_biochemical",
+      "label": "Biotechnology/Biochemical",
+      "anzscoCodes": ["233111"],
+      "matchingAnzsco": ["233111"],
+      "relatedAnzsco": ["233112"],
+      "matchedTitle": "Chemical Engineer",
+      "aliases": [
+        "biotechnology",
+        "biotechnology engineering",
+        "biochemical",
+        "biochemical engineering",
+        "biotechnology/biochemical",
+        "biotechnology and biochemical"
+      ]
     },
     {
       "id": "materials",

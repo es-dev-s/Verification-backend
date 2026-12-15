@@ -102,6 +102,13 @@ describe("assessor ANZSCO check (read-only)", () => {
     assert.equal(checkOccupation(ENG, { qualifications: OPEN }, "no-such-occupation"), null);
   });
 
+  it("preserves the rubric id when the checked ANZSCO code is shared", () => {
+    const check = checkOccupation(ENG, { qualifications: OPEN }, "mechatronics-engineer");
+    assert.ok(check);
+    assert.equal(check.candidate.anzscoCode, "233999");
+    assert.equal(check.occupationId, "mechatronics-engineer");
+  });
+
   it("case check only reads the case: saved result, manual choice and rows stay untouched", async () => {
     const savedResult = { anzscoCode: "233512", recommended: true, candidates: [] };
     const caseRow = {
@@ -137,6 +144,7 @@ describe("assessor ANZSCO check (read-only)", () => {
     const check = await checkOccupationForCase("case-check", "civil-engineer", load);
     assert.ok(check);
     assert.equal(check.candidate.anzscoCode, "233211");
+    assert.equal(check.occupationId, "civil-engineer");
     assert.deepEqual(loads, ["case-check"], "one read, nothing else");
     assert.deepEqual(caseRow, before, "case, saved result and manual choice unchanged");
 

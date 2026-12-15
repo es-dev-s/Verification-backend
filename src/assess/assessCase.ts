@@ -670,6 +670,27 @@ export async function assessCase(
     etTiersOf(shortlist, scoredAll),
     etPreciseOwnMatchPct(result, qualificationInfos),
   );
+  const checkedSelection =
+    assessorSelected &&
+    !scoredAll.some(
+      (item) =>
+        normalizeCode(item.rubric.anzscoCode) === normalizeCode(assessorSelected.anzscoCode) &&
+        item.rubric.title === assessorSelected.title,
+    )
+      ? checkOccupation(
+          extracted,
+          {
+            qualifications: qualificationInfos,
+            transcriptTexts,
+            engineeringTitledDegree: caseRow.engineeringTitledDegree,
+            lateralEntryDecided: lateralEntryDecided(lateral),
+            lateralEntryConfirmed: lateralEntryConfirmed(lateral),
+            priorStudyRows,
+          },
+          assessorSelected.occupationId,
+        )?.candidate
+      : undefined;
+  includeSelectedCandidate(result.candidates!, scoredAll, assessorSelected, checkedSelection);
   syncEtFinalScoreToOccupation(result);
   sortCandidatesByDisplayedScore(result);
   if (!opts?.occupationId) {
@@ -1635,6 +1656,7 @@ export function scoreWithManualSelection(
 
 /** Assessor "check an ANZSCO" result: one occupation scored on the saved subjects, never saved. */
 export type OccupationCheck = {
+  occupationId: string;
   candidate: AnzscoCandidate;
   track: Gate1TrackId | null;
   trackLabel: string | null;
@@ -1697,6 +1719,7 @@ export function checkOccupation(
     s,
   );
   return {
+    occupationId,
     candidate,
     track,
     trackLabel: track ? TRACK_LABELS[track] : null,
@@ -2066,6 +2089,34 @@ function candidateFromScored(s: ScoredOccupation): AnzscoCandidate {
     },
     s,
   );
+}
+
+function includeSelectedCandidate(
+  candidates: AnzscoCandidate[],
+  scored: readonly ScoredOccupation[],
+  selected: AssessorSelected | null | undefined,
+  checkedCandidate?: AnzscoCandidate,
+): void {
+  if (!selected) return;
+  const scoredSelection = scored.find(
+    (item) =>
+      normalizeCode(item.rubric.anzscoCode) === normalizeCode(selected.anzscoCode) &&
+      item.rubric.title === selected.title,
+  );
+  const candidate = scoredSelection
+    ? candidateFromScored(scoredSelection)
+    : checkedCandidate;
+  if (!candidate) return;
+  if (
+    candidates.some(
+      (item) =>
+        normalizeCode(item.anzscoCode) === normalizeCode(candidate.anzscoCode) &&
+        item.title === candidate.title,
+    )
+  ) {
+    return;
+  }
+  candidates.push(candidate);
 }
 
 /** Engineering Technologist's own scoring (first list that has it). */
@@ -2614,6 +2665,27 @@ export function assessExtractedSubjects(
     etTiersOf(scoredAll),
     etPreciseOwnMatchPct(result, opts?.qualifications),
   );
+  const checkedSelection =
+    assessorSelected &&
+    !scoredAll.some(
+      (item) =>
+        normalizeCode(item.rubric.anzscoCode) === normalizeCode(assessorSelected.anzscoCode) &&
+        item.rubric.title === assessorSelected.title,
+    )
+      ? checkOccupation(
+          normalised,
+          {
+            qualifications: opts?.qualifications,
+            transcriptTexts: opts?.transcriptTexts,
+            engineeringTitledDegree: opts?.engineeringTitledDegree,
+            lateralEntryDecided: opts?.lateralEntryDecided,
+            lateralEntryConfirmed: opts?.lateralEntryConfirmed,
+            priorStudyRows: opts?.priorStudyRows,
+          },
+          assessorSelected.occupationId,
+        )?.candidate
+      : undefined;
+  includeSelectedCandidate(result.candidates!, scoredAll, assessorSelected, checkedSelection);
   syncEtFinalScoreToOccupation(result);
   sortCandidatesByDisplayedScore(result);
   if (!opts?.occupationId) {
