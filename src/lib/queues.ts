@@ -25,7 +25,9 @@ let ocrQueue: Queue | null = null;
 
 function queueOptions() {
   return {
-    connection: redisConnection(),
+    // Producers must return an error to the uploader during a Redis outage.
+    // The long-lived BullMQ workers still reconnect indefinitely.
+    connection: { ...redisConnection(), maxRetriesPerRequest: 2 },
     defaultJobOptions: {
       attempts: config.extractAttempts,
       backoff: { type: "exponential" as const, delay: 3000 },

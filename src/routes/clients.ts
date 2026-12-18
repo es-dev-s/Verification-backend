@@ -14,11 +14,12 @@ import { CLIENT_NAME_FIELD } from "../lib/clientName.js";
 import { FIELD_OF_STUDY_FIELD } from "../assess/awardDetails.js";
 import { caseBusinessDegree } from "../assess/businessDegree.js";
 import { durationUnknownOfResult } from "../assess/durationUncertain.js";
+import { manualReviewReason } from "../assess/workflowRouting.js";
 import { prisma } from "../lib/prisma.js";
 import { getExtractQueue, getOcrQueue, ocrJobId } from "../lib/queues.js";
 import { withCurrentScoring } from "../risk/scoreRisk.js";
 import type { RiskAssessmentResult } from "../risk/schemas.js";
-import type { WorkflowRouting } from "../assess/schemas.js";
+import type { Gate1Decision, WorkflowRouting } from "../assess/schemas.js";
 
 /**
  * Clients list (one row per case for this browser's client id). Read-only:
@@ -61,6 +62,7 @@ type StoredRisk = {
 type StoredAssessmentJson = {
   title?: string | null;
   risk?: StoredRisk | null;
+  gate1?: Gate1Decision;
   workflowRouting?: WorkflowRouting;
 } | null;
 
@@ -146,8 +148,10 @@ export const clientRoutes: FastifyPluginAsync = async (app) => {
 
     const rows = cases.map((c) => {
       const json = (c.assessment?.resultJson ?? null) as StoredAssessmentJson;
-      const risk = currentRisk(json?.risk ?? null);
-      const occupation = resolveOccupation({
+      const advancedDiplomaCredit = json?.gate1?.advancedDiplomaCredit;
+      const reviewReason = manualReviewReason(json);
+      const risk = reviewReason ? null : currentRisk(json?.risk ?? null);
+      const occupation = advancedDiplomaCredit ? resolveOccupation({}) : resolveOccupation({
         riskCode: risk?.anzscoCode,
         riskTitle: risk?.title,
         targetOccupation: c.targetOccupation,
@@ -189,16 +193,11 @@ export const clientRoutes: FastifyPluginAsync = async (app) => {
             : null,
         documentCount: c.documents.length,
         manualReview: Boolean(
-          businessDegree ||
-            (json as { gate1?: { durationUncertain?: { reasonCode?: string } | null } } | null)?.gate1
-              ?.durationUncertain?.reasonCode === "DURATION_UNCERTAIN" ||
-            durationUnknownOfResult(json) ||
-            json?.workflowRouting?.code === "below_min_confidence",
+          reviewReason || businessDegree || json?.gate1?.durationUncertain || durationUnknownOfResult(json),
         ),
         workflowRouting: json?.workflowRouting ?? null,
         businessDegree,
-        durationUncertain:
-          (json as { gate1?: { durationUncertain?: unknown } } | null)?.gate1?.durationUncertain ?? null,
+        durationUncertain: json?.gate1?.durationUncertain ?? null,
         durationUnknown: durationUnknownOfResult(json),
         verification: verificationOf(review?.status),
         reviewStatus: review?.status ?? null,

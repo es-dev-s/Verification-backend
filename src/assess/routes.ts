@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { assessCase, checkOccupationForCase } from "../assess/assessCase.js";
+import { acquireAssessmentSlot, checkRateLimit } from "../lib/rateLimit.js";
 import { prisma } from "../lib/prisma.js";
 import { businessDegreeOfResult } from "./businessDegree.js";
 import { durationUnknownOfResult } from "./durationUncertain.js";
@@ -66,6 +67,9 @@ const overridesBody = z.object({
   countedYears: nullableNumber(0.5, 12),
   creditTotal: nullableNumber(0, 10_000),
   finalProject: z.string().trim().max(300).nullable().optional(),
+  completionDate: z.iso.date()
+    .refine((date) => date >= "1950-01-01" && date <= "2100-12-31")
+    .nullable().optional(),
   /** 0–1. */
   engineeringShare: nullableNumber(0, 1),
 });
@@ -87,12 +91,16 @@ export const assessRoutes: FastifyPluginAsync = async (app) => {
 
     const occupationPick = body.continueOccupation !== undefined ? body.continueOccupation : body.manualOccupation;
     const occupationSource = body.continueOccupation !== undefined ? "user" : "assessor";
-    if (body.continueOccupation) {
+    if (occupationPick) {
       const saved = await prisma.assessment.findUnique({ where: { caseId: id }, select: { resultJson: true } });
-      const business = businessDegreeOfResult(saved?.resultJson);
-      if (business) return reply.code(409).send({ error: business.reason });
-      const durationUnknown = durationUnknownOfResult(saved?.resultJson);
-      if (durationUnknown) return reply.code(409).send({ error: durationUnknown.reasonMessage });
+      const gate = (saved?.resultJson as { gate1?: { advancedDiplomaCredit?: true; reason: string } } | null)?.gate1;
+      if (gate?.advancedDiplomaCredit) return reply.code(409).send({ error: gate.reason });
+      if (body.continueOccupation) {
+        const business = businessDegreeOfResult(saved?.resultJson);
+        if (business) return reply.code(409).send({ error: business.reason });
+        const durationUnknown = durationUnknownOfResult(saved?.resultJson);
+        if (durationUnknown) return reply.code(409).send({ error: durationUnknown.reasonMessage });
+      }
     }
     if (occupationPick !== undefined) {
       if (occupationPick === null || occupationPick === "") {
@@ -121,11 +129,21 @@ export const assessRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    // Lateral entry: a prior-study transcript without subjects is read now
-    // (only that file; the bachelor's own transcripts are never re-read here).
-    await ensurePriorStudySubjects(id);
-
+    const quota = await checkRateLimit(`assessment:${id}`, 6);
+    if (!quota.ok) {
+      return reply.header("Retry-After", "60").code(429).send({
+        error: "Too many assessment requests for this case. Try again shortly.",
+      });
+    }
+    const release = await acquireAssessmentSlot(2);
+    if (!release) {
+      return reply.header("Retry-After", "10").code(503).send({
+        error: "Assessment is busy. Try again shortly.",
+      });
+    }
     try {
+      // Read only the prior-study file if it does not already have subjects.
+      await ensurePriorStudySubjects(id);
       const result = await assessCase(id, {
         subjectsOnly: true,
         rescore: Boolean(
@@ -145,6 +163,8 @@ export const assessRoutes: FastifyPluginAsync = async (app) => {
       const message = err instanceof Error ? err.message : String(err);
       req.log.error({ err }, "assess failed");
       return reply.code(500).send({ error: message });
+    } finally {
+      await release().catch((err) => req.log.warn({ err }, "assessment slot release failed"));
     }
   });
 

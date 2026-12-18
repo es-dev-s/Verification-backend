@@ -105,7 +105,7 @@ export function scoringQualification(
 ): QualificationInfo | null {
   if (!quals.length) return null;
   const titled = quals.filter(
-    (q) => (q.title ?? "").trim() || (q.fieldOfStudy ?? "").trim() || q.completionYear != null,
+    (q) => (q.title ?? "").trim() || (q.fieldOfStudy ?? "").trim() || q.completionYear != null || q.completionDateOverride,
   );
   const pool = titled.length ? titled : [...quals];
   return pool.find(isBachelorLike) ?? pool[0] ?? null;
@@ -123,6 +123,7 @@ export function completionYearOf(
   const q = scoringQualification(quals);
   if (!q) return { year: null, missing: true, sourceTitle: null };
   const year =
+    clampYear(Number(q.completionDateOverride?.slice(0, 4))) ??
     clampYear(q.completionYear as number) ??
     parseCompletionYear(q.completionYear, ...(q.texts ?? []));
   return {

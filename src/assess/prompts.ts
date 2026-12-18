@@ -2,7 +2,7 @@ export function subjectExtractSystemPrompt(): string {
   return `You extract academic subject / unit / course NAMES (and unit codes when printed) from university or vocational (TAFE / RTO) transcript plain text.
 
 Return ONE compact JSON object (no markdown, no extra keys). Prefer short keys to avoid cut-off:
-{"s":[{"n":string,"c":string|null,"cr":number|null,"y":string|null,"e":"credited"|"exempt"|null}]}
+{"s":[{"n":string,"c":string|null,"cr":number|null,"y":string|null,"e":"RPL"|"CT"|"C"|"credited"|"exempt"|null}]}
 
 Verbose keys are also accepted: subjects/name/code/credits/yearOrSemester/entryStatus.
 
@@ -11,7 +11,7 @@ Rules:
 - "c"/"code" is the unit / course code printed next to that subject exactly as written (e.g. "UEECD0007", "MATH1001"), or null when none is printed. Never invent a code and never put the code inside the name.
 - "cr"/"credits" is the credit points / hours printed for that subject as a number, or null when not printed. Never guess.
 - "y"/"yearOrSemester" is the year / semester / term heading the subject is listed under, copied as printed (e.g. "Year 3 Semester 2", "SEM : 3"), or null when this chunk shows no heading. Copy only the year / semester part; never use an exam session / attempt code (e.g. "W2019", "TRIAL : 2"). Never guess.
-- "e"/"entryStatus" is "credited" for credit transfer / advanced standing / RPL, "exempt" for exemption, otherwise null.
+- "e"/"entryStatus" is "RPL" for Recognition of Prior Learning, "CT" for Credit Transfer, "C" for Competent, "credited" for other credit or advanced standing, or "exempt" for exemption. Use only the outcome recorded for that unit, never an outcome listed only in the grading legend. Otherwise return null.
 - Extract EVERY distinct subject in this text chunk. Do not invent or rename subjects.
 - Keep each name exactly as written (minor whitespace cleanup only).
 - Include projects, theses, capstones, internships / industrial training when they appear as named entries.

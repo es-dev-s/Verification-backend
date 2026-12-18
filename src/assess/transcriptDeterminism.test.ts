@@ -150,10 +150,10 @@ describe("deterministic transcript extraction", () => {
     assert.equal(a, b);
     assert.equal(educationReadCacheKey([file], "bachelor"), educationReadCacheKey([file], "bachelor"));
     assert.notEqual(educationReadCacheKey([file], "bachelor"), educationReadCacheKey(["other"], "bachelor"));
-    assert.match(TRANSCRIPT_PARSER_VERSION, /^v9-/);
+    assert.match(TRANSCRIPT_PARSER_VERSION, /^v10-/);
     assert.notEqual(
       educationReadCacheKey([file], "bachelor"),
-      createHash("sha256").update(`v7-duration-detect|EDUCATION|bachelor|${file}`).digest("hex"),
+      createHash("sha256").update(`v9-duration-sot|EDUCATION|bachelor|${file}`).digest("hex"),
       "old parser cache keys must not match after a bump",
     );
   });

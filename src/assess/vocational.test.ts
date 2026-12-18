@@ -20,7 +20,7 @@ function row(name: string, code: string | null = null): ExtractedSubjectRow {
     name,
     code,
     credits: null,
-    grade: null,
+    grade: "C",
     yearOrSemester: null,
     qualification: "advanced_diploma",
     sourceSnippet: null,

@@ -5,6 +5,7 @@ import type { Gate1AwardLevel, QualificationType } from "./schemas.js";
 
 /** One qualification on the case (level mapped for scoring, title as entered/extracted). */
 export type QualificationInfo = {
+  incompleteUnitRead?: boolean;
   level: QualificationType;
   title: string | null;
   /** DB degree level as stored (e.g. "phd"), for Step 1 routing. */
@@ -28,6 +29,8 @@ export type QualificationInfo = {
   engineeringShareOverride?: number | null;
   /** Calendar year the qualification was completed (transcript / certificate). */
   completionYear?: number | null;
+  /** Assessor-confirmed calendar date (YYYY-MM-DD), kept separately from extraction. */
+  completionDateOverride?: string | null;
 };
 
 /**

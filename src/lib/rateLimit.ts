@@ -1,4 +1,25 @@
 import { getRedis } from "./redis.js";
+import { randomUUID } from "node:crypto";
+
+/** Shared across API replicas. Expiry recovers slots after a process exits. */
+export async function acquireAssessmentSlot(limit: number): Promise<(() => Promise<void>) | null> {
+  const redis = getRedis();
+  const key = "limits:active-assessments";
+  const token = randomUUID();
+  const leaseMs = 15 * 60_000;
+  const acquired = await redis.eval(
+    `local time = redis.call('TIME')
+     local now = time[1] * 1000 + math.floor(time[2] / 1000)
+     redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+     if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+     redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[3])
+     redis.call('PEXPIRE', KEYS[1], ARGV[2])
+     return 1`,
+    1, key, limit, leaseMs, token,
+  );
+  if (acquired !== 1) return null;
+  return async () => { await redis.zrem(key, token); };
+}
 
 /** Sliding 60s window counter. Returns true if under limit. */
 export async function checkRateLimit(

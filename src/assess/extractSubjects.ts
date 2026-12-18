@@ -35,7 +35,7 @@ export type TranscriptSource = {
 };
 
 /** Bump when extract prompt / normalisation / Groq seed behaviour changes. */
-export const SUBJECT_PARSER_VERSION = "v6-compact-continue";
+export const SUBJECT_PARSER_VERSION = "v7-vet-outcomes";
 
 /** Output budget for subject JSON. Compact keys + continue-on-cut-off. */
 export const SUBJECT_EXTRACT_MAX_TOKENS = 16_384;
@@ -175,7 +175,9 @@ export function dedupeSubjects(rows: ExtractedSubjectRow[]): ExtractedSubjectRow
       if (!existing.yearOrSemester && row.yearOrSemester) {
         existing.yearOrSemester = row.yearOrSemester;
       }
-      if (!existing.grade && row.grade) existing.grade = row.grade;
+      if (row.grade && (!existing.grade || (existing.grade === "C" && /^(?:RPL|CT)$/.test(row.grade)))) {
+        existing.grade = row.grade;
+      }
       continue;
     }
     seen.push({ ...row, isRepeat: row.isRepeat ?? false });
@@ -265,7 +267,7 @@ function compactFromRows(rows: ExtractedSubjectRow[]): CompactSubject[] {
     code: r.code ?? null,
     credits: r.credits,
     yearOrSemester: r.yearOrSemester,
-    entryStatus: r.grade === "Credit transfer" ? "credited" : r.grade === "Exempt" ? "exempt" : null,
+    entryStatus: r.grade === "Credit transfer" ? "credited" : r.grade,
   }));
 }
 

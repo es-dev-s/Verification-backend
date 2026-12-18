@@ -4,7 +4,7 @@ import { config } from "../config.js";
 import { deleteBlob, loadBlob, sha256, storeBlob } from "../lib/blob.js";
 import { detectFormatFromBytes } from "../lib/formats.js";
 import { prisma } from "../lib/prisma.js";
-import { getExtractQueue } from "../lib/queues.js";
+import { getExtractQueue, getOcrQueue, ocrJobId } from "../lib/queues.js";
 import { checkRateLimit } from "../lib/rateLimit.js";
 import {
   documentInSlot,
@@ -23,6 +23,22 @@ import {
 } from "../assess/lateralEntryStore.js";
 
 const DEGREE_LEVELS = new Set<string>(Object.values(DegreeLevel));
+
+// A document row is visible before Redis stores its bytes and accepts the job.
+// Never leave it looking queued if that handoff fails.
+async function queueUpload(documentId: string, submit: () => Promise<void>) {
+  try {
+    await submit();
+  } catch (err) {
+    await prisma.document.updateMany({
+      where: { id: documentId, status: "QUEUED" },
+      data: { status: "FAILED", error: "Could not start extraction. Use Retry." },
+    });
+    throw Object.assign(new Error("Could not start extraction. Check the file status and use Retry.", { cause: err }), {
+      statusCode: 503,
+    });
+  }
+}
 
 function fieldValue(
   fields: Record<string, { value?: string } | Array<{ value?: string }> | undefined>,
@@ -185,12 +201,14 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
           where: { id: sameSlot.id },
           data: { status: "QUEUED", error: null, text: null, extractionMethod: null, ocrConfidence: null },
         });
-        await storeBlob(sameSlot.id, bytes);
-        await getExtractQueue().add(
-          "extract",
-          { documentId: sameSlot.id },
-          { jobId: reextractJobId(sameSlot.id) },
-        );
+        await queueUpload(sameSlot.id, async () => {
+          await storeBlob(sameSlot.id, bytes);
+          await getExtractQueue().add(
+            "extract",
+            { documentId: sameSlot.id },
+            { jobId: reextractJobId(sameSlot.id) },
+          );
+        });
         if (priorStudy) watchPriorStudyDocument(caseId, sameSlot.id);
         return reply.code(200).send({ documentId: requeued.id, document: requeued, duplicate: true });
       }
@@ -225,18 +243,19 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(200).send({ documentId: raced.id, document: raced, duplicate: true });
     }
 
-    if (priorStudy) await addPriorStudyDocument(caseId, doc.id);
-    await storeBlob(doc.id, bytes);
-    if (!priorStudy) await markReadsStale(caseId);
-    if (!ready) {
-      await getExtractQueue().add(
-        "extract",
-        { documentId: doc.id },
-        { jobId: doc.id },
-      );
+    await queueUpload(doc.id, async () => {
+      if (priorStudy) await addPriorStudyDocument(caseId, doc.id);
+      await storeBlob(doc.id, bytes);
+      if (!priorStudy) await markReadsStale(caseId);
+      if (ready) return;
+      if (format === "PNG" || format === "JPG") {
+        await getOcrQueue().add("ocr", { documentId: doc.id }, { jobId: ocrJobId(doc.id) });
+      } else {
+        await getExtractQueue().add("extract", { documentId: doc.id }, { jobId: doc.id });
+      }
       // Read the earlier study's subjects as soon as the file is processed.
       if (priorStudy) watchPriorStudyDocument(caseId, doc.id);
-    }
+    });
 
     return reply.code(201).send({ documentId: doc.id, document: doc });
   });
@@ -267,11 +286,13 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
       where: { id: docId },
       data: { status: "QUEUED", error: null },
     });
-    await getExtractQueue().add(
-      "extract",
-      { documentId: docId },
-      { jobId: reextractJobId(docId) },
-    );
+    await queueUpload(docId, async () => {
+      await getExtractQueue().add(
+        "extract",
+        { documentId: docId },
+        { jobId: reextractJobId(docId) },
+      );
+    });
     return { document: updated };
   });
 

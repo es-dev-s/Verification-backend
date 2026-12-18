@@ -17,7 +17,8 @@ import { z } from "zod";
 import type { OccupationCheck } from "./assessCase.js";
 import { trackForAnzsco } from "./gate1.js";
 import { listAcademicOccupations } from "./loadRubric.js";
-import { monthIndex, unionMonths } from "./specialisation.js";
+import { unionMonths } from "./specialisation.js";
+import { postQualificationSpan } from "./workExperience.js";
 
 export const EM_ANZSCO = "133211";
 export const EM_OCCUPATION_ID = "engineering-manager";
@@ -112,11 +113,9 @@ export type EmJob = EmJobInput & {
 
 type Span = { a: number; b: number; fte: number };
 
-function spanOf(job: EmJobInput, now: Date): Span | null {
-  const a = monthIndex(job.start, now);
-  const bEnd = monthIndex(job.end, now, true);
-  if (a == null || bEnd == null || bEnd < a) return null;
-  return { a, b: bEnd + 1, fte: PART_TIME.test(job.title ?? "") ? 0.5 : 1 };
+function spanOf(job: EmJobInput, eligibleFrom: number | null, now: Date): Span | null {
+  const span = postQualificationSpan(job, eligibleFrom, now);
+  return span ? { a: span[0], b: span[1], fte: PART_TIME.test(job.title ?? "") ? 0.5 : 1 } : null;
 }
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -191,6 +190,7 @@ export function evaluateEngineeringManager(input: {
   jobs: EmJobInput[];
   answers: EmAnswers;
   prerequisite: EmPrerequisite;
+  experienceEligibleFrom: number | null;
   now?: Date;
 }): EngineeringManagerEvaluation {
   const now = input.now ?? new Date();
@@ -199,7 +199,7 @@ export function evaluateEngineeringManager(input: {
     const key = jobKey(j);
     const suggestedLevel = guessJobLevel(j.title);
     const level = answers.jobLevels[key] ?? suggestedLevel;
-    const span = spanOf(j, now);
+    const span = spanOf(j, input.experienceEligibleFrom, now);
     const job: EmJob = {
       ...j,
       key,
@@ -221,7 +221,7 @@ export function evaluateEngineeringManager(input: {
     .filter((s) => s.b > s.a);
   const years = { professional: fteYears(professionalSpans), manager: fteYears(managerSpans) };
 
-  const redirectSuggested = jobs.some((j) => j.level === "project") && !jobs.some((j) => j.level === "manager");
+  const redirectSuggested = withSpans.some(({ job, span }) => job.level === "project" && span) && !managerSpans.length;
 
   const proShort = yearShortfall(years.professional, EM_PROFESSIONAL_YEARS);
   const mgrShort = yearShortfall(years.manager, EM_MANAGER_YEARS);
@@ -241,7 +241,9 @@ export function evaluateEngineeringManager(input: {
       id: "experience",
       label: `${EM_PROFESSIONAL_YEARS} years as a professional engineer, then ${EM_MANAGER_YEARS} years as a manager`,
       status: experienceMissing.length ? "not_met" : "met",
-      detail: experienceMissing.length
+      detail: input.experienceEligibleFrom == null
+        ? "Degree completion could not be verified for work experience."
+        : experienceMissing.length
         ? experienceMissing.map((s) => s[0]!.toUpperCase() + s.slice(1)).join("; ")
         : `Professional level ${fmt(years.professional)} years, manager level ${fmt(years.manager)} years.`,
     },

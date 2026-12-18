@@ -21,8 +21,9 @@
  */
 import type { ExtractedSubjectRow } from "./schemas.js";
 import { specialisationMastersCheck } from "./workflowRouting.js";
+import { isStudyExperience, monthIndex, postQualificationSpan } from "./workExperience.js";
 
-export const SPECIALISATION_VERSION = "2026-11-26-masters-required";
+export const SPECIALISATION_VERSION = "2026-12-post-qualification-experience";
 
 export type SpecialisationTier = "no_risk" | "slight_risk" | "high_risk";
 
@@ -271,27 +272,6 @@ function coverage(terms: Term[], subjects: string[]): CoverageResult {
   return { matched, missing, coveragePct: pct(matched.length, terms.length) };
 }
 
-const MONTHS: Record<string, number> = {
-  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11,
-};
-
-/** Month index (year*12+month) from "Jan 2020", "01/2020", "2020-01", "2020" or "Present". */
-export function monthIndex(raw: string | null | undefined, now: Date, end = false): number | null {
-  const s = (raw ?? "").trim().toLowerCase();
-  if (!s) return null;
-  if (/present|current|ongoing|till date|to date|now/.test(s)) return now.getFullYear() * 12 + now.getMonth();
-  let m = s.match(/([a-z]{3,9})\.?\s*,?\s*((?:19|20)\d{2})/);
-  if (m && MONTHS[m[1]!.slice(0, 4)] != null) return Number(m[2]) * 12 + MONTHS[m[1]!.slice(0, 4)]!;
-  if (m && MONTHS[m[1]!.slice(0, 3)] != null) return Number(m[2]) * 12 + MONTHS[m[1]!.slice(0, 3)]!;
-  m = s.match(/\b(\d{1,2})\s*[/.-]\s*((?:19|20)\d{2})\b/);
-  if (m && Number(m[1]) >= 1 && Number(m[1]) <= 12) return Number(m[2]) * 12 + Number(m[1]) - 1;
-  m = s.match(/\b((?:19|20)\d{2})\s*[/.-]\s*(\d{1,2})\b/);
-  if (m && Number(m[2]) >= 1 && Number(m[2]) <= 12) return Number(m[1]) * 12 + Number(m[2]) - 1;
-  m = s.match(/\b((?:19|20)\d{2})\b/);
-  if (m) return Number(m[1]) * 12 + (end ? 11 : 0);
-  return null;
-}
-
 /** Union of month intervals [a, b) in months. */
 export function unionMonths(spans: Array<[number, number]>): number {
   const s = [...spans].filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
@@ -348,6 +328,7 @@ export type SpecialisationInput = {
     domainSuggested?: boolean | null;
   }>;
   cvText: string | null;
+  experienceEligibleFrom: number | null;
   now?: Date;
 };
 
@@ -395,14 +376,16 @@ export function assessSpecialisations(input: SpecialisationInput): Specialisatio
     const a = monthIndex(r.start, now);
     const bEnd = monthIndex(r.end, now, true);
     const b = bEnd != null ? bEnd + 1 : null;
-    if (a == null || b == null || b <= a || a > now.getFullYear() * 12 + now.getMonth()) timelineConsistent = false;
+    if (!isStudyExperience(r.title) && (a == null || b == null || b <= a || a > now.getFullYear() * 12 + now.getMonth())) {
+      timelineConsistent = false;
+    }
     const title = (r.title ?? "").trim();
     const engineering = (r.domainFinal ?? r.domainSuggested) !== false;
     return {
       title,
       start: r.start ?? null,
       end: r.end ?? null,
-      span: a != null && b != null && b > a ? ([a, b] as [number, number]) : null,
+      span: postQualificationSpan(r, input.experienceEligibleFrom, now),
       fte: /part[\s-]?time/i.test(`${title} ${blocks[i]!.slice(0, 200)}`) ? 0.5 : 1,
       engineering,
       block: blocks[i]!,
@@ -495,7 +478,7 @@ export function assessSpecialisations(input: SpecialisationInput): Specialisatio
             : 0;
       const months = p.span ? p.span[1] - p.span[0] : 0;
       const countedRole = relevance >= ROLE_COUNTED_RELEVANCE && !!p.span;
-      if (countedRole || specialistTitle) {
+      if (countedRole || (p.span && p.engineering && specialistTitle)) {
         for (const c of comps) {
           if (!compHits.has(c)) compHits.set(c, { item: c, evidence: p.title, confidence: specialistTitle ? 1 : 0.8 });
         }
@@ -523,7 +506,8 @@ export function assessSpecialisations(input: SpecialisationInput): Specialisatio
     const anySpecialistTitle = roles.some((r) => r.specialistTitle && r.counted);
     let tierB: SpecialisationTier = "high_risk";
     if (!rows.length) bNotes.push("No work experience on the case.");
-    else if (fteYears < PATHWAY_B_YEARS) bNotes.push(`${fteYears} FTE years in the specialisation (5 needed).`);
+    else if (input.experienceEligibleFrom == null) bNotes.push("Degree completion could not be verified for work experience.");
+    else if (fteYears < PATHWAY_B_YEARS) bNotes.push(`${fteYears} post-qualification FTE years in the specialisation (5 needed).`);
     else if (relevanceB >= 75 && anySpecialistTitle && competencyPct >= 50 && timelineConsistent) {
       // §4 No Risk also needs verifiable, detailed reference letters, which are
       // not stored in the system: best outcome is Slight Risk until the assessor

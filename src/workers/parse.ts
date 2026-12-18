@@ -2,6 +2,7 @@ import { config } from "../config.js";
 import { prisma } from "../lib/prisma.js";
 import { LATERAL_FIELD, priorStudyDocumentIds } from "../assess/lateralEntry.js";
 import { detectProgrammeDuration } from "../assess/detectProgrammeDuration.js";
+import { isStudyExperience } from "../assess/workExperience.js";
 import {
   formatGroqErrorForLog,
   loadGroqKeys,
@@ -547,7 +548,7 @@ export async function parseExperience(caseId: string) {
       start: sanitizeExtractedLabel(r.start),
       end: sanitizeExtractedLabel(r.end),
     }))
-    .filter((r) => Boolean(r.employer?.trim() || r.title?.trim()));
+    .filter((r) => !isStudyExperience(r.title) && Boolean(r.employer?.trim() || r.title?.trim()));
 
   const sorted = [...rows].sort(
     (a, b) =>

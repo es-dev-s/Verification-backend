@@ -1,7 +1,8 @@
 /**
  * Gate 1: qualification eligibility, decided BEFORE any scoring.
  *
- * Rules are checked top to bottom and the first match decides:
+ * Australian Advanced Diplomas with RPL or CT go straight to manual review.
+ * The remaining rules are checked top to bottom and the first match decides:
  *  1. Counted duration under 2 years (under 1 year for an Advanced Diploma),
  *     or certificate-level only → NOT ELIGIBLE (nothing is scored). A
  *     Bachelor / Master / PhD that is not an engineering title still opens
@@ -64,7 +65,9 @@ import {
   type FieldNotListedFlag,
 } from "./fieldOfStudyList.js";
 import { degreeLevelFromTitle } from "./extractSubjects.js";
+import { selectDegreeField } from "./degreeField.js";
 import type { VocationalOccupation } from "./loadRubric.js";
+import { qualificationOrigin } from "./origin.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
 import {
   countDuration,
@@ -73,6 +76,7 @@ import {
   isReliableCount,
 } from "./qualificationEvidence.js";
 import { classifyQualification, findQualificationCodes } from "./route.js";
+import { entryStatusGrade } from "./schemas.js";
 import { hasIct60220, TELECOM_ANZSCO_CODES } from "./telecomGroup.js";
 import type {
   EngineeringDecision,
@@ -263,6 +267,37 @@ export const CREDIT_GRADE_RE =
 export const CREDIT_NAME_RE = /\b(?:credit\s+transfer|advanced\s+standing|exempt(?:ed|ion)?|rpl)\b/i;
 /** Rows with a credit-transfer grade / name at or above which the flag is raised. */
 const CREDIT_ROWS_MIN = 2;
+
+function advancedDiplomaCreditReason(q: QualificationInfo, rows: readonly ExtractedSubjectRow[]): string | null {
+  if (qualificationOrigin({ qualifications: [q], rows }).origin !== "australian") return null;
+
+  // Read recorded outcomes in saved transcript text as well as in unit rows.
+  // Older extracts stored RPL and CT under the same grade.
+  const outcomes = new Set(rows.map((r) =>
+    r.grade === "Credit transfer" ? "credited" : entryStatusGrade(r.grade),
+  ));
+  for (const text of q.texts ?? []) {
+    for (const line of text.split(/\r?\n/)) {
+      const result = /^\s*(?:(?:assessment|qualification|course|overall)\s+)?(?:outcome|result)\s*[:|]\s*(.+?)\s*$/i.exec(line);
+      const unit = /^\s*[A-Z]{3,8}\d{3,5}[A-Z]?\b.+?\s+(RPL|CT|Recognition of Prior Learning|Credit Transfer)\s*$/i.exec(line);
+      const outcome = result?.[1] ?? unit?.[1];
+      if (outcome) outcomes.add(entryStatusGrade(outcome));
+    }
+  }
+  // The legacy grade was ambiguous. Prefer explicit evidence from the text.
+  if (outcomes.has("RPL")) {
+    return outcomes.has("CT")
+      ? "Recognition of Prior Learning (RPL) and Credit Transfer (CT)"
+      : "Recognition of Prior Learning (RPL)";
+  }
+  if (outcomes.has("CT")) return "Credit Transfer (CT)";
+  if (outcomes.has("credited") || outcomes.has("Credit transfer")) return "a recorded credit outcome (RPL or CT)";
+  if (q.incompleteUnitRead || !rows.length) return "an incomplete unit read";
+  if (rows.some((row) => entryStatusGrade(row.grade) !== "C")) {
+    return "units that are not marked Competent";
+  }
+  return null;
+}
 
 function flagsFor(
   q: QualificationInfo,
@@ -776,11 +811,32 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
   // With an engineering qualification on file, a business degree or a
   // qualification that is not engineering is never used, whatever its level.
   const engineeringOnFile = evals.some((e) => !e.business && e.engineering.decision === "yes");
+  const bachelor = evals.find((e) => e.award === "bachelor" || e.award === "honours");
+  const master = evals.find((e) => e.award === "master");
+  const isIct = (e: QualEval) =>
+    /^(?:computer_engineering|computer_science|software_engineering)$/.test(e.q.fieldOfStudyId ?? "") ||
+    /\b(?:ict|information\s+technology|information\s+(?:and|&)\s+communication(?:s)?\s+technology|computer\s+(?:science|engineering)|software\s+engineering)\b/i.test(
+      `${e.q.title ?? ""} ${e.q.fieldOfStudy ?? ""}`,
+    );
+  const ictBachelor = Boolean(bachelor && master && isIct(bachelor));
+  const isNonEngineeringMaster = (e: QualEval) => e.award === "master" && (
+    isIct(e) || Boolean(e.business) || e.engineering.decision === "no" ||
+    (e.engineering.titleSignal === "other" &&
+      /\b(?:master\s+of\s+(?:arts|education|laws?|humanities)|history|literature|linguistics|philosophy)\b/i.test(`${e.q.title ?? ""} ${e.q.fieldOfStudy ?? ""}`))
+  );
+  const nonEngineeringMaster = evals.find(isNonEngineeringMaster);
+  const bachelorField = bachelor?.q.fieldOfStudyId !== "others" && bachelor && selectDegreeField([bachelor.q]).fieldId;
+  const bachelorOnly = bachelor && nonEngineeringMaster && !bachelor.business &&
+    bachelor.engineering.decision === "yes" && bachelorField;
   const setAside = (e: QualEval) =>
-    engineeringOnFile && (Boolean(e.business) || e.engineering.decision === "no");
+    (ictBachelor && e.award === "master") ||
+    (Boolean(bachelorOnly) && isNonEngineeringMaster(e)) ||
+    (engineeringOnFile && !(ictBachelor && e === bachelor) && (Boolean(e.business) || e.engineering.decision === "no"));
   for (const e of evals.filter(setAside)) {
     notes.push(
-      e.business
+      ictBachelor && e.award === "master"
+        ? `"${label(e)}" is set aside for the ICT bachelor's Engineering Technologist assessment.`
+        : e.business
         ? `"${label(e)}" is a business degree (matched "${e.business.keyword}"): not used for assessment, the engineering qualification is assessed.`
         : `"${label(e)}" is not an engineering qualification: not used for assessment, the engineering qualification is assessed.`,
     );
@@ -825,7 +881,7 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
         flags: e.flags,
         used: e === usedEval,
         outcome: setAside(e)
-          ? `${e.business ? "business degree" : "not engineering"} – not used for assessment`
+          ? "Not used for assessment"
           : outcomeText(e, outcomes.get(e)),
         businessDegree: e.business,
         notUsedForAssessment: setAside(e),
@@ -843,6 +899,53 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
   // No qualification on file.
   if (!evals.length) {
     return finish("manual_review", 2, "Manual review needed: no qualification is on file for this case.", null);
+  }
+
+  if (bachelor && master && !ictBachelor && !bachelorOnly &&
+      (bachelor.business || bachelor.engineering.decision !== "yes" || !bachelorField)) {
+    if (bachelor.business || bachelor.engineering.decision !== "yes") {
+      const finding = bachelor.business || bachelor.engineering.decision === "no"
+        ? `The Bachelor's qualification, "${label(bachelor)}", was identified as non-engineering.`
+        : `The available evidence did not confirm "${label(bachelor)}" as an engineering Bachelor's qualification.`;
+      return finish(
+        "manual_review",
+        2,
+        `${finding} Automatic assessment of a Bachelor's and Master's pair requires an identifiable engineering Bachelor's for this pathway. The Master's qualification ("${label(master)}") does not satisfy that requirement on its own. Please verify the Bachelor's transcript and field of study, then record the outcome of the manual review.`,
+        bachelor,
+        bachelor.business,
+      );
+    }
+    const flag = fieldNotListedFlag(bachelor.q.fieldOfStudy ?? null);
+    return finish("manual_review", 2, `Manual review needed: the field of study for "${label(bachelor)}" could not be classified.`, bachelor, null, null, flag);
+  }
+
+  for (const e of evals) {
+    if (e.award !== "advanced_diploma") continue;
+    const credit = advancedDiplomaCreditReason(e.q, rowsFor(e.q, input.rows, single));
+    if (!credit) continue;
+    outcomes.set(e, { kind: "manual", reason: credit });
+    const reason = `The transcript for "${label(e)}" shows ${credit}. Automatic matching requires every unit to be verified as Competent (C), so no ANZSCO suggestion or match percentage was generated. Please check the unit results against the original transcript and record your decision in Final Client Verification.`;
+    const gate = finish("manual_review", 2, reason, e);
+    return {
+      ...gate,
+      advancedDiplomaCredit: true,
+      tracks: gate.tracks.map((track) => ({ ...track, anzscoCodes: [] })),
+    };
+  }
+
+  if (ictBachelor && bachelor) {
+    const reason = "ICT bachelor: assess through the Engineering Technologist pathway.";
+    const gate = finish("open", 4, reason, bachelor);
+    return {
+      ...gate,
+      tracks: gate.tracks.map((track) => track.track === "engineering_technologist" ? { ...track, reason } : track),
+    };
+  }
+
+  if (bachelor && master && !nonEngineeringMaster &&
+      (master.engineering.decision !== "yes" || !selectDegreeField([master.q]).fieldId)) {
+    const flag = fieldNotListedFlag(master.q.fieldOfStudy ?? null);
+    return finish("manual_review", 2, `Manual review needed: the field of study for "${label(master)}" could not be classified.`, master, null, null, flag);
   }
 
   // ---- Rule 1: not eligible ----------------------------------------------
@@ -911,10 +1014,9 @@ export function evaluateGate1(input: Gate1Input): Gate1Decision {
   }
 
   // ---- Rule 2 (case-level): field of study not on the list ("Others") ------
-  // Always blocks when the assessor picked Others — even if the degree title
-  // names engineering (ranking has no listed field to map).
+  // A non-engineering Master's set aside in favour of the Bachelor's cannot block it.
   if (othersRequiresManualReview()) {
-    const othersEval = evals.find((e) => e.q.fieldOfStudyId === "others");
+    const othersEval = evals.find((e) => e.q.fieldOfStudyId === "others" && !(bachelorOnly && e.award === "master" && setAside(e)));
     if (othersEval) {
       const flag = fieldNotListedFlag(othersEval.q.fieldOfStudy ?? null);
       return finish(

@@ -21,6 +21,9 @@ import {
   type EngineeringManagerEvaluation,
 } from "./engineeringManager.js";
 import { NoSavedSubjectsError, TelecomNeedsIct60220Error } from "./manualOccupation.js";
+import { priorStudyDocumentIds } from "./lateralEntry.js";
+import { qualificationInfosFor, usableTranscripts } from "./transcriptData.js";
+import { experienceEligibleFrom } from "./workExperience.js";
 
 export type EngineeringManagerCheck = EngineeringManagerEvaluation & {
   anzscoCode: string;
@@ -40,7 +43,12 @@ function loadCaseForEm(caseId: string) {
         orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
         select: { title: true, employer: true, start: true, end: true },
       },
-      fieldSources: { where: { field: EM_FIELD, degreeLevel: null }, select: { finalValue: true } },
+      qualifications: { orderBy: [{ degreeLevel: "asc" }, { id: "asc" }] },
+      documents: {
+        where: { status: "DONE", type: { in: ["TRANSCRIPT", "CERTIFICATE"] } },
+        select: { id: true, type: true, status: true, degreeLevel: true, text: true, createdAt: true },
+      },
+      fieldSources: true,
     },
   });
 }
@@ -85,14 +93,20 @@ export async function engineeringManagerForCase(
 ): Promise<EngineeringManagerCheck> {
   const row = await deps.load(caseId);
   if (!row) throw new Error("Case not found");
-  const answers = answersOverride ?? parseEmAnswers(row.fieldSources[0]?.finalValue ?? null);
+  const answers = answersOverride ?? parseEmAnswers(
+    row.fieldSources.find((f) => f.field === EM_FIELD && f.degreeLevel == null)?.finalValue ?? null,
+  );
   const disciplines = engineeringManagerDisciplines();
   const discipline = disciplines.find((d) => d.occupationId === answers.disciplineId) ?? null;
   const prerequisite = await prerequisiteFor(caseId, discipline, deps.check);
+  const priorStudy = priorStudyDocumentIds(row.fieldSources);
+  const transcripts = usableTranscripts(row.documents, priorStudy);
+  const qualifications = qualificationInfosFor(row.qualifications, transcripts, row.fieldSources);
   const evaluation = evaluateEngineeringManager({
     jobs: row.experienceRows.map((j) => ({ title: j.title, employer: j.employer, start: j.start, end: j.end })),
     answers,
     prerequisite,
+    experienceEligibleFrom: experienceEligibleFrom(qualifications, row.documents.filter((d) => !priorStudy.has(d.id))),
   });
   return {
     ...evaluation,

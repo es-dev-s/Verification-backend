@@ -62,7 +62,7 @@ const subjectExtractLlmItemRawSchema = z.object({
   /** Year / semester heading the subject sits under, as printed (null when not printed). */
   yearOrSemester: z.union([z.string(), z.number()]).nullable().optional(),
   y: z.union([z.string(), z.number()]).nullable().optional(),
-  /** Entry granted by credit transfer / advanced standing ("credited") or exemption ("exempt"). */
+  /** Recorded unit outcome, including RPL, CT, C and other credit or exemption. */
   entryStatus: z.string().nullable().optional(),
   e: z.string().nullable().optional(),
 });
@@ -175,15 +175,15 @@ export function subjectNameToExtractedRow(
   });
 }
 
-/**
- * Credited / exempt entry → the `grade` value Gate 1 and the lateral-entry
- * check read ("Credit transfer" / "Exempt"); anything else → null.
- */
+/** Normalize a recorded unit outcome for Gate 1 and the lateral-entry check. */
 export function entryStatusGrade(raw: string | null | undefined): string | null {
   const s = (raw ?? "").trim().toLowerCase();
   if (!s || s === "null" || s === "none") return null;
+  if (/^(?:rpl|(?:recognition of|recogni[sz]ed)\s+prior\s+learning)(?:\s*\(rpl\))?$/.test(s)) return "RPL";
+  if (/^(?:ct|crt|credit\s*transfer(?:red)?)(?:\s*\(ct\))?$/.test(s)) return "CT";
+  if (/^(?:c|competent(?:\s*\(c\))?)$/.test(s)) return "C";
   if (/exempt|exemption|\bex\b/.test(s)) return "Exempt";
-  if (/credit|advanced\s*standing|\bct\b|rpl|recogni[sz]ed/.test(s)) return "Credit transfer";
+  if (/credit|advanced\s*standing/.test(s)) return "Credit transfer";
   return null;
 }
 
@@ -863,6 +863,8 @@ export type Gate1Decision = {
    * (reasonCode FIELD_NOT_LISTED). Stops automatic scoring.
    */
   fieldNotListed?: FieldNotListedFlag | null;
+  /** Australian Advanced Diploma with RPL or CT. Blocks ANZSCO assignment. */
+  advancedDiplomaCredit?: true;
   notes: string[];
 };
 

@@ -197,7 +197,7 @@ describe("assessor-selected occupation (Gate 1 manual review)", () => {
     assert.ok(mechCard.matches.length > 0, "matched subjects are shown");
     assert.ok(Array.isArray(mechCard.unmatched));
     assert.ok(mechCard.missingSubjects.tier1 && mechCard.missingSubjects.tier2);
-    assert.equal(riskGateBlockReason(r), null);
+    assert.equal(riskGateBlockReason(r), r.gate1?.reason);
   });
 
   it("keeps a checked, user-selected occupation available for Risk when outside the shortlist", () => {
@@ -229,13 +229,11 @@ describe("assessor-selected occupation (Gate 1 manual review)", () => {
 
 describe("riskGateBlockReason", () => {
   const gate = (result: Gate1Decision["result"]) => ({ result }) as Gate1Decision;
-  const sel = { anzscoCode: "233512", title: "Mechanical Engineer", occupationId: "mechanical-engineer" };
-  it("open runs; manual review runs only with an assessor-selected occupation; not eligible never", () => {
+  it("allows an open gate and blocks manual review and ineligible cases", () => {
     assert.equal(riskGateBlockReason({}), null);
     assert.equal(riskGateBlockReason({ gate1: gate("open") }), null);
-    assert.match(riskGateBlockReason({ gate1: gate("manual_review") }) ?? "", /manual review/);
-    assert.equal(riskGateBlockReason({ gate1: gate("manual_review"), assessorSelected: sel }), null);
-    assert.match(riskGateBlockReason({ gate1: gate("not_eligible"), assessorSelected: sel }) ?? "", /not eligible/);
+    assert.equal(riskGateBlockReason({ gate1: gate("manual_review") }), "Manual review was suggested for this client.");
+    assert.match(riskGateBlockReason({ gate1: gate("not_eligible") }) ?? "", /not eligible/);
     assert.match(
       riskGateBlockReason({
         gate1: gate("open"),

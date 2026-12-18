@@ -12,6 +12,7 @@ import {
   analyzeWorkExperienceForCandidates,
   type OccupationWorkJudgement,
 } from "./experienceBoost.js";
+import { experienceEligibleFrom, postQualificationSpan } from "./workExperience.js";
 import { buildExplanationFallback, writeExplanation } from "./explain.js";
 import {
   hashAssessmentInput,
@@ -101,6 +102,8 @@ import {
   lateralEntryForCase,
   qualificationInfosFor,
   readSavedSubjectHash,
+  partialFromSaved,
+  TRANSCRIPT_EXTRACTION_FIELD,
   resolveSubjects,
   syncResultCardQualifications,
   rowFromDb,
@@ -274,10 +277,8 @@ export async function assessCase(
   await syncResultCardQualifications(caseId, caseRow.documents, caseRow.qualifications);
 
   // Earlier-study transcripts (lateral entry) are never the bachelor's own subjects.
-  const transcripts = usableTranscripts(
-    caseRow.documents,
-    priorStudyDocumentIds(caseRow.fieldSources),
-  );
+  const priorStudyDocumentSet = priorStudyDocumentIds(caseRow.fieldSources);
+  const transcripts = usableTranscripts(caseRow.documents, priorStudyDocumentSet);
   const lateralState = lateralStateOf(caseRow.fieldSources);
   // Latest finished CV wins (a re-upload replaces the older one).
   const cvDoc = [...caseRow.documents]
@@ -306,6 +307,13 @@ export async function assessCase(
     caseRow.fieldSources,
   );
   const gateOverrides = gateOverridesOf(qualificationInfos);
+  const now = new Date();
+  const experienceFrom = experienceEligibleFrom(
+    qualificationInfos,
+    caseRow.documents.filter((d) => !priorStudyDocumentSet.has(d.id)),
+    now,
+  );
+  const eligibleExperienceRows = caseRow.experienceRows.filter((row) => postQualificationSpan(row, experienceFrom, now));
   // Assessor-selected occupation (used only when Gate 1 = manual review).
   const manualSelection = manualSelectionFrom(caseRow.fieldSources);
   const transcriptTexts = transcripts.map((t) => t.text ?? "");
@@ -333,6 +341,10 @@ export async function assessCase(
     subjectHash,
     cvText,
     experienceRows: caseRow.experienceRows.map(withoutTimestamps),
+    postQualificationExperienceFrom: experienceFrom,
+    advancedDiplomaCompetencyGate: 2,
+    ...(caseRow.experienceRows.length ? { requirePostQualificationStart: true } : {}),
+    ...(eligibleExperienceRows.length ? { engineeringExperienceGuard: 1 } : {}),
     qualifications: caseRow.qualifications.map(withoutTimestamps),
     selectedDegreeLevels: caseRow.selectedDegreeLevels,
     engineeringTitledDegree: caseRow.engineeringTitledDegree,
@@ -351,7 +363,9 @@ export async function assessCase(
     config: scoringConfigFingerprint(),
     // ET plus degree-title field filter / −15 pp penalty / academic alignment (20 Nov 2026).
     etDegreeField: 2,
-    workflowRouting: 1,
+    workflowRouting: 2,
+    ...(qualificationInfos.some((q) => q.level === "master") && qualificationInfos.some((q) => q.level === "bachelor")
+      ? { bachelorMasterGate: 3 } : {}),
     // businessGate: business-degree manual review (29 Nov 2026), then business
     // degrees set aside next to an engineering degree; only cases with a
     // business title re-score once.
@@ -377,6 +391,7 @@ export async function assessCase(
     if (!cached.extractedSubjects?.length && persistedRows.length) {
       cached.extractedSubjects = persistedRows;
     }
+    if (cached.gate1?.advancedDiplomaCredit) return cached;
     const cachedRows = persistedRows.length ? persistedRows : cached.extractedSubjects ?? [];
     const cachedLateral = lateralEntryForCase({
       infos: qualificationInfos,
@@ -402,9 +417,9 @@ export async function assessCase(
         useLlm && assessConfig.llmWorkExperience
           ? (occs) =>
               analyzeWorkExperienceForCandidates(
-                caseRow.experienceRows,
+                eligibleExperienceRows,
                 occs.map((s) => ({ anzscoCode: s.rubric.anzscoCode, title: s.rubric.title })),
-                { useLlm: true, deadlineMs },
+                { useLlm: true, deadlineMs, engineeringField: engineeringExperienceField(cached.gate1, qualificationInfos) },
               )
           : null,
     });
@@ -423,12 +438,14 @@ export async function assessCase(
     sortCandidatesByDisplayedScore(cached);
     // Deterministic, so derived on load for results saved before it existed.
     if (cached.specialisation === undefined || (cached.specialisation && cached.specialisation.version !== SPECIALISATION_VERSION)) {
-      cached.specialisation = specialisationFor(cached, cachedRows, caseRow, cvText, qualificationInfos);
+      cached.specialisation = specialisationFor(cached, cachedRows, caseRow, cvText, experienceFrom, qualificationInfos);
     }
-    applyWorkflowRouting(cached, {
-      qualifications: qualificationInfos,
-      userSelected: manualSelection?.source === "user",
-    });
+    if (cached.gate1?.result !== "not_eligible" || cached.assessorSelected) {
+      applyWorkflowRouting(cached, {
+        qualifications: qualificationInfos,
+        userSelected: manualSelection?.source === "user",
+      });
+    }
     const history = occupationSelectionHistoryFrom(caseRow.fieldSources);
     if (history.length) cached.occupationSelectionHistory = history;
     return cached;
@@ -466,8 +483,14 @@ export async function assessCase(
       useLlm,
       deadlineMs,
     });
-    if (!resolved && opts?.subjectsOnly) throw new NoSavedSubjectsError();
     if (!resolved) {
+      const gate = evaluateGate1({ qualifications: qualificationInfos, rows: [], durationManualReview: opts?.durationManualReview });
+      if (gate.advancedDiplomaCredit || (opts?.durationManualReview && gate.result === "manual_review")) {
+        const blocked = gateBlockedResult(gate, []);
+        await saveAssessment(caseId, blocked, "");
+        return blocked;
+      }
+      if (opts?.subjectsOnly) throw new NoSavedSubjectsError();
       return emptyNoMatch(
         "Could not extract subjects from the transcript (LLM unavailable and no cached subjects).",
       );
@@ -477,7 +500,10 @@ export async function assessCase(
     cacheable = resolved.cacheable;
   }
 
-  if (!extracted.length) {
+  if (extraction.partial) {
+    for (const qualification of qualificationInfos) qualification.incompleteUnitRead = true;
+  }
+  if (!extracted.length && !evaluateGate1({ qualifications: qualificationInfos, rows: [] }).advancedDiplomaCredit) {
     return emptyNoMatch("No subjects found in the transcript.");
   }
 
@@ -515,6 +541,7 @@ export async function assessCase(
   // until a duration is entered (Gate 1 then uses durationSource "manual").
   // DURATION_UNKNOWN is the same stop, chosen from Verify details.
   if (
+    gate.advancedDiplomaCredit ||
     gate.durationUncertain ||
     gate.durationUnknown ||
     (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected)
@@ -558,9 +585,9 @@ export async function assessCase(
     useLlm && assessConfig.llmWorkExperience
       ? (occs) =>
           analyzeWorkExperienceForCandidates(
-            caseRow.experienceRows,
+            eligibleExperienceRows,
             occs.map((s) => ({ anzscoCode: s.rubric.anzscoCode, title: s.rubric.title })),
-            { useLlm: true, deadlineMs },
+            { useLlm: true, deadlineMs, engineeringField: engineeringExperienceField(gate, qualificationInfos) },
           )
       : null;
   const workJudgements: OccupationWorkJudgement[] = [];
@@ -716,7 +743,7 @@ export async function assessCase(
     result.confidence = null;
   }
 
-  result.specialisation = specialisationFor(result, result.extractedSubjects, caseRow, cvText, qualificationInfos);
+  result.specialisation = specialisationFor(result, result.extractedSubjects, caseRow, cvText, experienceFrom, qualificationInfos);
 
   result.explanation = await writeExplanation(result, {
     useLlm: useLlm && assessConfig.llmExplanation,
@@ -744,6 +771,7 @@ function specialisationFor(
     experienceRows: Array<{ title: string | null; start: string | null; end: string | null; domainFinal: boolean | null; domainSuggested: boolean | null }>;
   },
   cvText: string | null,
+  experienceFrom: number | null,
   qualificationInfos: readonly QualificationInfo[] = [],
 ): SpecialisationResult | null {
   try {
@@ -758,7 +786,7 @@ function specialisationFor(
       ...(result.candidates ?? []).map((c) => c.anzscoCode),
     ].filter(Boolean);
     if (!specialisationApplies({ candidateCodes, qualifications })) return null;
-    return assessSpecialisations({ rows, qualifications, experienceRows: caseRow.experienceRows, cvText });
+    return assessSpecialisations({ rows, qualifications, experienceRows: caseRow.experienceRows, cvText, experienceEligibleFrom: experienceFrom });
   } catch (err) {
     console.warn("[assess] specialisation check skipped:", (err as Error).message);
     return null;
@@ -1098,6 +1126,23 @@ function syncEtFinalScoreToOccupation(result: AssessmentResult): void {
   }
 }
 
+function engineeringExperienceField(
+  gate: Gate1Decision | null | undefined,
+  qualifications: readonly QualificationInfo[],
+): string | null {
+  for (const q of qualifications) {
+    if (q.fieldOfStudyId === "others") continue;
+    const accepted = gate?.qualifications.some(
+      (entry) => entry.level === q.level && entry.title === (q.title?.trim() || null) &&
+        entry.engineering === "yes" && !entry.notUsedForAssessment,
+    );
+    if (!accepted) continue;
+    const field = selectDegreeField([q]);
+    if (field.fieldId && field.label) return field.label;
+  }
+  return null;
+}
+
 function degreeFieldCodes(field: DegreeFieldSelection | null | undefined): Set<string> {
   const codes = field?.matchedAnzscoCodes?.length
     ? field.matchedAnzscoCodes
@@ -1371,6 +1416,7 @@ export function scoreRoutedOccupations(
   const out: ScoredOccupation[] = [];
   const quals = scope.qualifications;
   const degreeField = selectDegreeField(quals);
+  if (gate.advancedDiplomaCredit) return { scored: out, gate, degreeField };
   const diplomaField = selectDiplomaField(quals);
   const etOffered = etOfferedForQualifications(quals);
 
@@ -1605,7 +1651,7 @@ export function scoreWithManualSelection(
 } {
   const routed = scoreRoutedOccupations(extracted, ctx);
   const userContinue = Boolean(ctx.userSelectedContinue || manual?.source === "user");
-  if (!manual || ctx.occupationId?.trim()) {
+  if (!manual || ctx.occupationId?.trim() || routed.gate.advancedDiplomaCredit) {
     return { ...routed, assessorSelected: null };
   }
   // Open gate: assessor picker is ignored (historical); Continue only highlights.
@@ -1669,7 +1715,8 @@ export type OccupationCheck = {
 
 /**
  * Score one occupation for the assessor's check (pure, deterministic, no AI).
- * Gate 1 never blocks it; the result says whether Gate 1 opened the track.
+ * Gate 1 blocks Australian Advanced Diploma RPL or CT checks. Otherwise the
+ * result says whether Gate 1 opened the track.
  * An occupation in an open track is scored exactly like its ranked card;
  * otherwise like the manual-review targeted run. Null when the occupation
  * has no usable rubric.
@@ -1791,6 +1838,10 @@ export async function checkOccupationForCase(
     transcripts,
     caseRow.fieldSources,
   );
+  const extractionRecord = caseRow.fieldSources.find((field) => field.field === TRANSCRIPT_EXTRACTION_FIELD);
+  if (partialFromSaved(extractionRecord?.extractedValue ?? null, extractionRecord?.finalValue ?? null)) {
+    for (const qualification of qualificationInfos) qualification.incompleteUnitRead = true;
+  }
   const lateral = lateralEntryForCase({
     infos: qualificationInfos,
     rows,
@@ -2585,6 +2636,7 @@ export function assessExtractedSubjects(
     opts?.manualSelection,
   );
   if (
+    gate.advancedDiplomaCredit ||
     gate.durationUncertain ||
     gate.durationUnknown ||
     (!gateIsOpen(gate) && !opts?.occupationId && !assessorSelected)

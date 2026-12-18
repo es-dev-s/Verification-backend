@@ -14,6 +14,77 @@ import { evaluateGate1 } from "./gate1.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
 import type { ExtractedSubjectRow } from "./schemas.js";
 
+describe("engineering Bachelor's with a non-engineering Master's", () => {
+  const bachelor: QualificationInfo = { level: "bachelor", title: "Bachelor of Mechanical Engineering", countedYearsOverride: 4 };
+  const master: QualificationInfo = { level: "master", title: "Master of Business Administration", fieldOfStudyId: "others" };
+  const rows = [sub("Engineering Mechanics"), sub("Principles of Marketing", "master")];
+
+  it("assesses the Bachelor's and sets aside the Master's field and subjects", () => {
+    const result = assessExtractedSubjects(rows, { qualifications: [bachelor, master] });
+    assert.equal(result.gate1?.result, "open");
+    assert.equal(result.gate1?.qualificationUsed, bachelor.title);
+    assert.equal(result.gate1?.qualifications[1]?.notUsedForAssessment, true);
+    assert.ok(result.candidates?.length);
+    assert.ok(result.candidates.every((candidate) => !candidate.matches.some((match) => JSON.stringify(match).includes("Principles of Marketing"))));
+  });
+
+  it("sets aside a clearly non-engineering Master's without its transcript subjects", () => {
+    const gate = evaluateGate1({
+      qualifications: [bachelor, { ...master, title: "Master of Arts in History" }],
+      rows: [rows[0]!],
+    });
+    assert.equal(gate.result, "open");
+    assert.equal(gate.qualifications[1]?.notUsedForAssessment, true);
+  });
+
+  for (const title of ["Master of Software Engineering", "Master of Science in Physics"]) {
+    it(`sets aside ${title} despite its technical field`, () => {
+      const gate = evaluateGate1({ qualifications: [bachelor, { ...master, title }], rows });
+      assert.equal(gate.result, "open");
+      assert.equal(gate.qualifications[1]?.notUsedForAssessment, true);
+    });
+  }
+
+  const engineeringMaster: QualificationInfo = { level: "master", title: "Master of Mechanical Engineering", countedYearsOverride: 2 };
+
+  it("keeps both engineering degrees available for subject matching", () => {
+    const gate = evaluateGate1({ qualifications: [bachelor, engineeringMaster], rows });
+    assert.equal(gate.result, "open");
+    assert.ok(gate.qualifications.every((q) => !q.notUsedForAssessment));
+  });
+
+  it("routes a non-engineering Bachelor with an engineering Master to manual review", () => {
+    const gate = evaluateGate1({
+      qualifications: [{ ...bachelor, title: "Bachelor of Science in Physics" }, engineeringMaster], rows,
+    });
+    assert.equal(gate.result, "manual_review");
+    assert.match(gate.reason, /identified as non-engineering/);
+    assert.match(gate.reason, /does not satisfy that requirement on its own/);
+    assert.match(gate.reason, /verify the Bachelor's transcript and field of study/);
+  });
+
+  it("opens only Engineering Technologist for an ICT Bachelor with a Master", () => {
+    const gate = evaluateGate1({
+      qualifications: [{ ...bachelor, title: "Bachelor of Computer Engineering" }, engineeringMaster], rows,
+    });
+    assert.equal(gate.result, "open");
+    assert.deepEqual(gate.tracks.filter((track) => track.open).map((track) => track.track), ["engineering_technologist"]);
+    assert.equal(gate.qualifications[1]?.notUsedForAssessment, true);
+  });
+
+  for (const qualification of [
+    { ...bachelor, title: "Bachelor of Accounting" },
+    { ...bachelor, title: "Bachelor of Engineering" },
+    { ...bachelor, fieldOfStudyId: "others" },
+  ]) {
+    it(`flags ${qualification.title} with field ${qualification.fieldOfStudyId ?? "inferred from title"}`, () => {
+      const gate = evaluateGate1({ qualifications: [qualification, master], rows });
+      assert.equal(gate.result, "manual_review");
+      assert.equal(gate.qualificationUsed, qualification.title);
+    });
+  }
+});
+
 /** Same titles as Verification-Frontend lib/businessDegree.test.ts (the two matchers must agree). */
 const KEYWORD_CASES: Array<[string, string | null, string | null]> = [
   ["Bachelor of Business Administration", null, "Business Administration"],
