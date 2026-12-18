@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { assessExtractedSubjects, checkOccupation } from "./assessCase.js";
 import { evidenceConfig } from "./evidenceConfig.js";
 import { evaluateGate1, openTracks } from "./gate1.js";
 import { listVocationalOccupations } from "./loadRubric.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
-import type { ExtractedSubjectRow, QualificationType } from "./schemas.js";
+import { subjectNameToExtractedRow, type ExtractedSubjectRow, type QualificationType } from "./schemas.js";
 import { buildQualificationSummaries } from "./transcriptData.js";
 
 const voc = listVocationalOccupations();
@@ -41,6 +42,91 @@ const gate = (q: QualificationInfo, rows: ExtractedSubjectRow[]) =>
   evaluateGate1({ qualifications: [q], rows, vocational: voc });
 
 const advDip: QualificationInfo = { level: "advanced_diploma", title: "Advanced Diploma of Engineering (Mechanical)" };
+
+describe("Australian Advanced Diploma outcomes", () => {
+  const australian = { ...advDip, country: "Australia" };
+  const rowsWith = (entryStatus: string) => {
+    const rows = engRows("advanced_diploma").map((row) => ({ ...row, grade: "C" }));
+    const outcome = subjectNameToExtractedRow(ENG[0]!, null, { entryStatus });
+    return [{ ...rows[0]!, grade: outcome.grade }, ...rows.slice(1)];
+  };
+
+  for (const [outcome, grade, reason] of [
+    ["Recognition of Prior Learning", "RPL", /Recognition of Prior Learning \(RPL\)/],
+    ["Credit Transfer", "CT", /Credit Transfer \(CT\)/],
+  ] as const) {
+    it(`routes one ${grade} among competent units to manual review without ANZSCO`, () => {
+      const rows = rowsWith(outcome);
+      const qualifications = [{ ...australian, countedYearsOverride: 0.5 }];
+      const result = assessExtractedSubjects(rows, { qualifications });
+      assert.equal(result.gate1?.result, "manual_review");
+      assert.match(result.gate1!.reason, reason);
+      assert.match(result.gate1!.reason, /no ANZSCO suggestion or match percentage was generated/);
+      assert.match(result.gate1!.reason, /check the unit results against the original transcript/);
+      assert.equal(rows[0]!.grade, grade);
+      assert.equal(result.anzscoCode, null);
+      assert.deepEqual(result.candidates, []);
+      assert.ok(result.gate1?.tracks.every((track) => track.anzscoCodes.length === 0));
+    });
+  }
+
+  it("keeps Competent on the normal path even when the transcript defines RPL and CT", () => {
+    const q = { ...australian, texts: ["Legend: C = Competent, CT = Credit Transfer, RPL = Recognition of Prior Learning"] };
+    const rows = rowsWith("Competent (C)");
+    assert.equal(rows[0]!.grade, "C");
+    assert.equal(gate(q, rows).result, "open");
+  });
+
+  for (const grade of ["NYC", "NC", "Pass", null]) {
+    it(`blocks automatic matching when a unit result is ${grade ?? "blank"}`, () => {
+      const rows = rowsWith("Competent");
+      rows[0]!.grade = grade;
+      const result = assessExtractedSubjects(rows, { qualifications: [australian] });
+      assert.equal(result.gate1?.result, "manual_review");
+      assert.equal(result.anzscoCode, null);
+      assert.deepEqual(result.candidates, []);
+    });
+  }
+
+  it("requires unit evidence and a complete read", () => {
+    assert.equal(gate(australian, []).result, "manual_review");
+    assert.equal(gate({ ...australian, incompleteUnitRead: true }, rowsWith("Competent")).result, "manual_review");
+  });
+
+  it("recovers RPL from a saved transcript whose grade was previously collapsed into credit transfer", () => {
+    const q = { ...australian, texts: ["MEM23004 Engineering Mathematics I RPL\nMEM23005 Engineering Physics C"] };
+    const rows = engRows("advanced_diploma");
+    rows[0]!.grade = "Credit transfer";
+    assert.match(gate(q, rows).reason, /Recognition of Prior Learning \(RPL\)/);
+  });
+
+  it("reports both RPL and CT when both are recorded", () => {
+    const q = { ...australian, texts: ["Qualification outcome: CT"] };
+    const result = gate(q, rowsWith("RPL"));
+    assert.equal(result.result, "manual_review");
+    assert.match(result.reason, /Recognition of Prior Learning \(RPL\) and Credit Transfer \(CT\)/);
+  });
+
+  it("blocks an explicit ANZSCO check and a saved manual selection", () => {
+    const rows = engRows("advanced_diploma");
+    rows[0]!.grade = "RPL";
+    const qualifications = [australian];
+    const occupationId = "233512";
+    const manualSelection = { occupationId, anzscoCode: occupationId, title: "Mechanical Engineer", source: "user" as const };
+    assert.equal(checkOccupation(rows, { qualifications }, occupationId), null);
+    for (const options of [{ occupationId }, { manualSelection }]) {
+      const result = assessExtractedSubjects(rows, { qualifications, ...options });
+      assert.equal(result.gate1?.result, "manual_review");
+      assert.equal(result.anzscoCode, null);
+      assert.deepEqual(result.candidates, []);
+      assert.ok(!result.assessorSelected);
+    }
+  });
+
+  it("leaves a single CT on an overseas Advanced Diploma under its existing rules", () => {
+    assert.equal(gate({ ...advDip, country: "Canada" }, rowsWith("Credit Transfer")).result, "open");
+  });
+});
 
 describe("Advanced Diploma: default duration when none is found", () => {
   it("config: the default is 1 year", () => {

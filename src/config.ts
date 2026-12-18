@@ -34,7 +34,7 @@ export const config = {
   maxInFlightJobsPerCase: intEnv("MAX_IN_FLIGHT_JOBS_PER_CASE", 4),
   parseRpm: intEnv("PARSE_RPM", 60),
   extractConcurrency: intEnv("EXTRACT_CONCURRENCY", 4),
-  ocrConcurrency: intEnv("OCR_CONCURRENCY", 1),
+  ocrConcurrency: intEnv("OCR_CONCURRENCY", 2),
   geminiModels: (
     process.env.GEMINI_MODEL_FALLBACKS ??
     process.env.GEMINI_MODEL ??

@@ -31,6 +31,7 @@ import {
 import type { ExtractedSubjectRow } from "./schemas.js";
 
 const NOW = new Date(2026, 10, 1);
+const ELIGIBLE_FROM = 2010 * 12;
 const MET: EmPrerequisite = {
   status: "met",
   disciplineId: "civil-engineer",
@@ -48,6 +49,21 @@ const YES: EmAnswers = {
 
 const job = (title: string, start: string, end: string): EmJobInput => ({ title, employer: "Acme", start, end });
 
+it("uses only post-completion professional and management experience", () => {
+  const r = evaluateEngineeringManager({
+    jobs: [
+      job("Civil Engineer", "Jan 2015", "Jun 2022"),
+      job("Industrial Visit", "Jul 2022", "Jun 2023"),
+      job("Engineering Manager", "Jul 2023", "Jun 2025"),
+    ],
+    answers: YES,
+    prerequisite: MET,
+    experienceEligibleFrom: 2020 * 12 + 6,
+    now: NOW,
+  });
+  assert.deepEqual(r.years, { professional: 0, manager: 2 });
+});
+
 describe("Engineering Manager: job levels", () => {
   it("guesses the level from the title", () => {
     assert.equal(guessJobLevel("Civil Engineer"), "professional");
@@ -63,7 +79,7 @@ describe("Engineering Manager: job levels", () => {
   it("the assessor level overrides the guess (keyed by title, employer and start)", () => {
     const jobs = [job("Project Manager", "Jan 2015", "Dec 2019")];
     const answers = { ...YES, jobLevels: { [jobKey(jobs[0]!)]: "manager" as const } };
-    const r = evaluateEngineeringManager({ jobs, answers, prerequisite: MET, now: NOW });
+    const r = evaluateEngineeringManager({ jobs, answers, prerequisite: MET, experienceEligibleFrom: ELIGIBLE_FROM, now: NOW });
     assert.equal(r.jobs[0]!.suggestedLevel, "project");
     assert.equal(r.jobs[0]!.level, "manager");
     assert.equal(r.redirectSuggested, false);
@@ -76,6 +92,7 @@ describe("Engineering Manager: outcomes", () => {
       jobs: [job("Civil Engineer", "Jan 2010", "Dec 2016"), job("Engineering Manager", "Jan 2017", "Present")],
       answers: YES,
       prerequisite: MET,
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     assert.equal(r.outcome, "qualified");
@@ -94,6 +111,7 @@ describe("Engineering Manager: outcomes", () => {
       ],
       answers: { ...YES, rseApplied: false },
       prerequisite: { ...MET, status: "not_met", detail: "Civil Engineer: subject match does not pass (40%)." },
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     assert.equal(r.outcome, "not_qualified");
@@ -117,6 +135,7 @@ describe("Engineering Manager: outcomes", () => {
       ],
       answers: YES,
       prerequisite: MET,
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     // Full-time 2010-2012 (3 years) + part-time 2012 (1 year at half) = 3.5
@@ -127,13 +146,14 @@ describe("Engineering Manager: outcomes", () => {
 
   it("Project Manager / Project Engineer: suggests the redirect, the assessor confirms", () => {
     const jobs = [job("Civil Engineer", "Jan 2010", "Dec 2016"), job("Project Manager", "Jan 2017", "Present")];
-    const open = evaluateEngineeringManager({ jobs, answers: YES, prerequisite: MET, now: NOW });
+    const open = evaluateEngineeringManager({ jobs, answers: YES, prerequisite: MET, experienceEligibleFrom: ELIGIBLE_FROM, now: NOW });
     assert.equal(open.redirectSuggested, true);
     assert.equal(open.outcome, "pending");
     const redirect = evaluateEngineeringManager({
       jobs,
       answers: { ...YES, redirectConfirmed: true },
       prerequisite: MET,
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     assert.equal(redirect.outcome, "redirect");
@@ -143,6 +163,7 @@ describe("Engineering Manager: outcomes", () => {
       jobs,
       answers: { ...YES, redirectConfirmed: false },
       prerequisite: MET,
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     assert.equal(declined.outcome, "not_qualified");
@@ -153,6 +174,7 @@ describe("Engineering Manager: outcomes", () => {
       jobs: [job("Civil Engineer", "Jan 2010", "Dec 2016"), job("Engineering Manager", "Jan 2017", "Present")],
       answers: EMPTY_EM_ANSWERS,
       prerequisite: prerequisiteFromCheck(null, null),
+      experienceEligibleFrom: ELIGIBLE_FROM,
       now: NOW,
     });
     assert.equal(r.outcome, "pending");
@@ -198,7 +220,9 @@ describe("Engineering Manager: Professional Engineer prerequisite", () => {
           { title: "Civil Engineer", employer: "A", start: "Jan 2010", end: "Dec 2016" },
           { title: "Engineering Manager", employer: "B", start: "Jan 2017", end: "Present" },
         ],
-        fieldSources: [{ finalValue: JSON.stringify(YES) }],
+        documents: [],
+        qualifications: [{ degreeLevel: "bachelor", degreeTitle: "Bachelor of Civil Engineering", completionYear: 2009 }],
+        fieldSources: [{ field: "emEligibility", degreeLevel: null, finalValue: JSON.stringify(YES) }],
       })) as unknown as EmDeps["load"],
       check: async (_caseId, occupationId) => {
         calls.push(occupationId);

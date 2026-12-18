@@ -3,6 +3,17 @@ import assert from "node:assert/strict";
 import { analyzeWorkExperienceForCandidates } from "./experienceBoost.js";
 
 describe("analyzeWorkExperienceForCandidates", () => {
+  it("blocks Analytical Chemist from supporting Chemical Engineer without an engineering field", async () => {
+    const result = await analyzeWorkExperienceForCandidates(
+      [{ title: "Analytical Chemist", employer: "ChemCo", domainFinal: true }],
+      [{ anzscoCode: "233111", title: "Chemical Engineer" }],
+      { engineeringField: null },
+    );
+    assert.deepEqual(result, [
+      { anzscoCode: "233111", related: false, matchedJobs: [], analysis: "" },
+    ]);
+  });
+
   it("returns related=false for all occupations when LLM is disabled", async () => {
     const result = await analyzeWorkExperienceForCandidates(
       [

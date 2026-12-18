@@ -6,7 +6,8 @@ let redis: Redis | null = null;
 export function getRedis(): Redis {
   if (!redis) {
     redis = new Redis(config.redisUrl, {
-      maxRetriesPerRequest: null,
+      maxRetriesPerRequest: 2,
+      commandTimeout: 15_000,
       enableReadyCheck: false,
     });
   }

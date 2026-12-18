@@ -4,6 +4,7 @@ import {
   loadGroqKeys,
 } from "../lib/groqClient.js";
 import { assessConfig } from "./config.js";
+import { trackForAnzsco } from "./gate1.js";
 import {
   workExperienceTop3SystemPrompt,
   workExperienceTop3UserPrompt,
@@ -36,6 +37,7 @@ export type OccupationWorkJudgement = {
 export type AnalyzeWorkExperienceOpts = {
   useLlm?: boolean;
   deadlineMs?: number;
+  engineeringField?: string | null;
 };
 
 /**
@@ -56,6 +58,8 @@ export async function analyzeWorkExperienceForCandidates(
   }));
 
   if (!occupations.length) return empty;
+  const eligible = occupations.filter((o) => opts?.engineeringField || !trackForAnzsco(o.anzscoCode));
+  if (!eligible.length) return empty;
   if (opts?.useLlm === false) return empty;
   if (!rows.some((r) => (r.title ?? "").trim() || (r.employer ?? "").trim())) {
     return empty;
@@ -80,7 +84,7 @@ export async function analyzeWorkExperienceForCandidates(
     })
     .join("\n");
 
-  const occupationsSummary = occupations
+  const occupationsSummary = eligible
     .map((o, i) => `${i + 1}. ANZSCO ${o.anzscoCode} — ${o.title}`)
     .join("\n");
 
@@ -91,7 +95,8 @@ export async function analyzeWorkExperienceForCandidates(
 
   try {
     const { data } = await generateJsonGroq(
-      workExperienceTop3UserPrompt(jobsSummary, occupationsSummary),
+      workExperienceTop3UserPrompt(jobsSummary, occupationsSummary) +
+        (opts?.engineeringField ? `\nConfirmed engineering field: ${opts.engineeringField}. A qualification alone does not make a job relevant. Chemistry laboratory work alone does not demonstrate chemical engineering duties.` : ""),
       workExperienceTop3SystemPrompt(),
       {
         apiKey,
@@ -103,7 +108,8 @@ export async function analyzeWorkExperienceForCandidates(
     const parsed = workExperienceTop3AnalysisSchema.parse(
       data,
     ) as WorkExperienceTop3Analysis;
-    return mergeJudgements(occupations, parsed, rows);
+    const judged = mergeJudgements(eligible, parsed, rows);
+    return empty.map((fallback) => judged.find((j) => j.anzscoCode === fallback.anzscoCode) ?? fallback);
   } catch (err) {
     console.error(
       "[assess] work experience Groq failed:",

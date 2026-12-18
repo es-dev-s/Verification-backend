@@ -94,6 +94,7 @@ async function upsertFieldFinals(
   }
   if (!body.fieldFinals) return;
   for (const [field, finalValue] of Object.entries(body.fieldFinals)) {
+    if (field.startsWith(TRANSCRIPT_FIELD_PREFIX)) continue;
     await prisma.fieldSource.upsert({
       where: {
         caseId_field_degreeLevel: {

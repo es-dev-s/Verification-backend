@@ -3,10 +3,10 @@ import { describe, it } from "node:test";
 import type { ExtractedSubjectRow, QualificationType } from "./schemas.js";
 import {
   assessSpecialisations,
-  monthIndex,
   specialisationApplies,
   type SpecialisationInput,
 } from "./specialisation.js";
+import { monthIndex } from "./workExperience.js";
 
 const now = new Date(2026, 10, 1);
 function rows(q: QualificationType, names: string[]): ExtractedSubjectRow[] {
@@ -47,6 +47,7 @@ const base = (over: Partial<SpecialisationInput>): SpecialisationInput => ({
   rows: rows("bachelor", [...CIVIL_CORE, ...STRUCT_BASE]),
   qualifications: [{ degreeLevel: "bachelor", degreeTitle: "Bachelor of Civil Engineering", institution: "Uni" }],
   experienceRows: [],
+  experienceEligibleFrom: 2010 * 12,
   cvText: null,
   now,
   ...over,
@@ -128,6 +129,17 @@ describe("Pathway A (Master's)", () => {
 });
 
 describe("Pathway B (work experience)", () => {
+  it("excludes jobs that started before completion and study placements", () => {
+    const r = assessSpecialisations(base({
+      experienceEligibleFrom: 2020 * 12 + 6,
+      experienceRows: [
+        { title: "Structural Engineer", start: "Jan 2017", end: "Dec 2018" },
+        { title: "Structural Engineer", start: "Jan 2019", end: "Jun 2022" },
+        { title: "Structural Engineer Internship", start: "Jul 2022", end: "Jun 2025" },
+      ],
+    }));
+    assert.equal(spec(r, "233214").pathwayB.fteYears, 0);
+  });
   const cv = `Structural Design Engineer
 Structural analysis and modelling in ETABS and STAAD.Pro; design of beams, columns and slabs;
 wind load and seismic load calculations; structural drawings and detailing to AS 3600; design sign-off.

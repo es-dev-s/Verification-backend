@@ -3,7 +3,7 @@ import { FIELD_OF_STUDY_FIELD } from "../assess/awardDetails.js";
 import { assessConfig } from "../assess/config.js";
 import type { QualificationInfo } from "../assess/qualificationCheck.js";
 import type { AssessmentResult, QualificationType } from "../assess/schemas.js";
-import { routingForSelectedOccupation } from "../assess/workflowRouting.js";
+import { manualReviewReason, routingForSelectedOccupation } from "../assess/workflowRouting.js";
 import { historicalStatsForAnzsco } from "./historical.js";
 import { academicRubricFor, riskComponentSplits } from "./componentSplit.js";
 import { withSimilarCases } from "./similarCases.js";
@@ -71,14 +71,16 @@ function findCandidate(
 
 async function persistRisk(
   caseId: string,
+  updatedAt: Date,
   assessmentJson: StoredAssessment,
   risk: RiskAssessmentResult,
 ): Promise<void> {
   const next: StoredAssessment = { ...assessmentJson, risk };
-  await prisma.assessment.update({
-    where: { caseId },
+  const saved = await prisma.assessment.updateMany({
+    where: { caseId, updatedAt },
     data: { resultJson: next as object },
   });
+  if (!saved.count) throw new Error("The assessment changed while risk was running. Reload the case.");
 }
 
 const QUAL_LEVELS: readonly QualificationType[] = [
@@ -118,11 +120,12 @@ export function riskQualificationInfos(
  * Why risk cannot run for this assessment (null when it can).
  * `workflowRouting` must already be the routing for the occupation being scored,
  * not the recommended occupation's saved flag.
- * Gate 1 must be open, or manual review with an assessor-selected occupation.
  */
 export function riskGateBlockReason(
-  assessment: Pick<AssessmentResult, "gate1" | "assessorSelected" | "workflowRouting">,
+  assessment: Pick<AssessmentResult, "gate1" | "workflowRouting">,
 ): string | null {
+  const reviewReason = manualReviewReason(assessment);
+  if (reviewReason) return reviewReason;
   if (assessment.workflowRouting && !assessment.workflowRouting.allowRisk) {
     return (
       assessment.workflowRouting.message ||
@@ -130,11 +133,9 @@ export function riskGateBlockReason(
     );
   }
   const gate = assessment.gate1;
-  if (!gate || gate.result === "open") return null;
-  if (gate.result === "manual_review" && assessment.assessorSelected) return null;
-  return gate.result === "not_eligible"
+  return gate?.result === "not_eligible"
     ? "Risk analysis is not available: the assessment Gate 1 result is not eligible."
-    : "Risk analysis is not available: the assessment Gate 1 result needs manual review.";
+    : null;
 }
 
 /**
@@ -157,6 +158,8 @@ export async function runRiskAssessment(
   }
 
   const assessment = caseRow.assessment.resultJson as unknown as StoredAssessment;
+  const existingBlock = riskGateBlockReason(assessment);
+  if (existingBlock) throw new Error(existingBlock);
   const candidate = findCandidate(assessment, opts.anzscoCode, opts.title);
   if (!candidate) {
     throw new Error(
@@ -171,7 +174,6 @@ export async function runRiskAssessment(
   });
   const blocked = riskGateBlockReason({
     gate1: assessment.gate1,
-    assessorSelected: assessment.assessorSelected,
     workflowRouting: selectedRouting,
   });
   if (blocked) throw new Error(blocked);
@@ -234,7 +236,7 @@ export async function runRiskAssessment(
   const llm = await judgeRiskWithLlm(scored, { deadlineMs });
   const result: RiskAssessmentResult = withCompetence(scored, llm);
 
-  await persistRisk(caseId, assessment, result);
+  await persistRisk(caseId, caseRow.assessment.updatedAt, assessment, result);
 
   if (title) {
     await prisma.case.update({
@@ -252,7 +254,7 @@ export async function getStoredRisk(
   const row = await prisma.assessment.findUnique({ where: { caseId } });
   if (!row?.resultJson) return null;
   const json = row.resultJson as unknown as StoredAssessment;
-  if (!json.risk) return null;
+  if (!json.risk || manualReviewReason(json)) return null;
   return withCurrentScoring({
     ...json.risk,
     precedent: json.risk.precedent ?? emptyPrecedentCheck(),
@@ -268,6 +270,8 @@ export async function patchRiskCompetence(
     throw new Error("No assessment found.");
   }
   const assessment = row.resultJson as unknown as StoredAssessment;
+  const blocked = riskGateBlockReason(assessment);
+  if (blocked) throw new Error(blocked);
   if (!assessment.risk) {
     throw new Error("No risk result yet. Run risk analysis first.");
   }
@@ -282,6 +286,6 @@ export async function patchRiskCompetence(
       (n) => !n.startsWith(COMPETENCE_CONFLICT_PREFIX),
     ),
   };
-  await persistRisk(caseId, assessment, next);
+  await persistRisk(caseId, row.updatedAt, assessment, next);
   return withCurrentScoring(next);
 }

@@ -39,13 +39,12 @@ export async function processFastExtractJob(documentId: string): Promise<void> {
   });
   if (claimed.count === 0) return;
 
-  if (doc.format === "PNG" || doc.format === "JPG") {
-    await enqueueOcr(documentId);
-    return;
-  }
-
   let done = false;
   try {
+    if (doc.format === "PNG" || doc.format === "JPG") {
+      await enqueueOcr(documentId);
+      return;
+    }
     const bytes = await loadBlob(documentId);
     if (!bytes) {
       await markExtractFailed(documentId, "please re-upload");
@@ -101,10 +100,12 @@ export async function processFastExtractJob(documentId: string): Promise<void> {
   }
 }
 
-/** One scan at a time. Does not run for a document that is already Ready. */
-export async function processOcrExtractJob(documentId: string): Promise<void> {
+/** BullMQ limits concurrent scans and deduplicates them by document ID. */
+export async function processOcrExtractJob(documentId: string, queuedAt: number): Promise<void> {
   const doc = await prisma.document.findUnique({ where: { id: documentId } });
   if (!doc || !shouldStartOcrExtract(doc.status)) return;
+  const startedAt = Date.now();
+  const waitMs = Math.max(0, startedAt - queuedAt);
 
   await prisma.document.update({
     where: { id: documentId },
@@ -156,6 +157,7 @@ export async function processOcrExtractJob(documentId: string): Promise<void> {
   } finally {
     // Keep the bytes when the read failed so Retry can queue it again.
     if (done) await deleteBlob(documentId).catch(() => undefined);
+    console.info(`[ocr] doc=${documentId} format=${doc.format} waitMs=${waitMs} processingMs=${Date.now() - startedAt} success=${done}`);
   }
 }
 

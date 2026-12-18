@@ -10,7 +10,7 @@ import path from "node:path";
 import type { ExtractedSubjectRow } from "./schemas.js";
 
 /** Bump to force every file to be read again. */
-export const TRANSCRIPT_PARSER_VERSION = "v9-duration-sot";
+export const TRANSCRIPT_PARSER_VERSION = "v10-vet-outcomes";
 
 export type CachedTranscriptRead = {
   parserVersion: string;

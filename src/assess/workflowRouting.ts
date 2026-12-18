@@ -3,7 +3,7 @@
  *  1. Configurable confidence floor (default 50%): no auto-recommend below it.
  *     The routing record keeps the top scores and the factors that lowered them.
  *  2. Continue with this ANZSCO after a check: lock that occupation, score it,
- *     label User-selected; below the floor is allowed with a manual-review flag.
+ *     label User-selected; below the floor sends the case to manual review.
  *  3. Continue on a closed track → manual intervention (no automated risk).
  *     A track is closed when Gate 1 did not open it, or track-status.json marks it closed.
  *  4. Specialisation ANZSCOs (specialisation-anzsco.json) require a Master's in
@@ -26,6 +26,23 @@ import type {
   WorkflowRoutingKind,
   WorkflowTopScore,
 } from "./schemas.js";
+
+export function manualReviewReason(assessment: {
+  gate1?: Pick<Gate1Decision, "result" | "reason"> | null;
+  workflowRouting?: WorkflowRouting | null;
+} | null | undefined): string | null {
+  if (assessment?.gate1?.result === "manual_review") {
+    return assessment.gate1.reason?.trim() || "Manual review was suggested for this client.";
+  }
+  const workflow = assessment?.workflowRouting;
+  if (workflow?.kind === "manual_review" || workflow?.kind === "manual_intervention") {
+    if (workflow.code === "below_min_confidence" && workflow.allowRisk) {
+      return `The occupation match is below the minimum confidence of ${workflow.minConfidence}%.`;
+    }
+    return workflow.message?.trim() || "Manual review was suggested for this client.";
+  }
+  return null;
+}
 
 export type { WorkflowRouting, WorkflowRoutingCode, WorkflowRoutingKind };
 
@@ -307,8 +324,8 @@ export function previewContinueRouting(opts: {
     return routing(
       "manual_review",
       "below_min_confidence",
-      `No ANZSCO reached ${min}%. Confidence is ${Math.round(highest)}%. Continuing labels it User-selected and sends the case to manual review; risk can still run.`,
-      true,
+      `The chosen occupation's confidence is ${Math.round(highest)}%, below ${min}%. Continuing sends the case to manual review.`,
+      false,
       highest,
     );
   }
@@ -385,7 +402,11 @@ export function applyWorkflowRouting(
     }
   }
 
-  if (highest < min) {
+  const selected = result.assessorSelected;
+  const selectedConfidence = selected && result.candidates?.find((c) =>
+    c.anzscoCode.replace(/\s+/g, "") === selected.anzscoCode.replace(/\s+/g, "") && c.title === selected.title,
+  )?.confidenceScore;
+  if (highest < min || (selectedConfidence != null && selectedConfidence < min)) {
     clearAutomatedRecommendation(result);
     const floor = {
       topScores: scores,
@@ -395,8 +416,8 @@ export function applyWorkflowRouting(
       result.workflowRouting = routing(
         "manual_review",
         "below_min_confidence",
-        `No ANZSCO reached ${min}%. The chosen occupation is ${Math.round(highest)}%. The case is flagged for manual review; risk can still run.`,
-        true,
+        `The chosen occupation's confidence is ${Math.round(selectedConfidence ?? highest)}%, below ${min}%. The case is flagged for manual review.`,
+        false,
         highest,
         floor,
       );

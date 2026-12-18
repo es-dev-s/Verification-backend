@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import Fastify from "fastify";
+import { prisma } from "../lib/prisma.js";
 import {
   deriveAwardDetails,
   displayDegreeTitle,
@@ -10,6 +12,8 @@ import { matchStudyFieldText } from "./fieldOfStudyList.js";
 import { evaluateGate1 } from "./gate1.js";
 import { listVocationalOccupations } from "./loadRubric.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
+import { completionYearOf } from "./qualificationYear.js";
+import { assessRoutes } from "./routes.js";
 import { withTermIndex } from "./qualificationEvidence.js";
 import type { ExtractedSubjectRow } from "./schemas.js";
 import {
@@ -19,8 +23,59 @@ import {
   qualificationInfosFor,
   TRANSCRIPT_FIELDS,
 } from "./transcriptData.js";
+import { experienceEligibleFrom, postQualificationSpan } from "./workExperience.js";
 
 const voc = listVocationalOccupations();
+
+it("saves and clears a valid completion date and returns recalculated experience", async (t) => {
+  const level = "bachelor" as const;
+  let savedDate: string | null = null;
+  const caseMethods = { findFirst: prisma.case.findFirst, findUnique: prisma.case.findUnique };
+  const fieldMethods = { findFirst: prisma.fieldSource.findFirst, upsert: prisma.fieldSource.upsert };
+  t.after(() => {
+    Object.assign(prisma.case, caseMethods);
+    Object.assign(prisma.fieldSource, fieldMethods);
+  });
+  Object.assign(prisma.case, {
+    findFirst: async () => ({ id: "completion-case" }),
+    findUnique: async () => ({
+      id: "completion-case",
+      selectedDegreeLevels: [level],
+      qualifications: [{ degreeLevel: level, degreeTitle: "Bachelor of Engineering", completionYear: 2020 }],
+      documents: [],
+      extractedSubjects: [],
+      experienceRows: [{ title: "Engineer", start: "Jan 2021", end: "Dec 2022" }],
+      assessment: null,
+      fieldSources: [fs(TRANSCRIPT_FIELDS.completionDate, savedDate)],
+    }),
+  });
+  Object.assign(prisma.fieldSource, {
+    findFirst: async () => null,
+    upsert: async ({ update }: { update: { finalValue: string | null } }) => {
+      savedDate = update.finalValue;
+      return {};
+    },
+  });
+  const app = Fastify().decorateRequest("clientId", "test-client");
+  t.after(() => app.close());
+  await app.register(assessRoutes);
+  const save = (completionDate: string | null) => app.inject({
+    method: "PUT",
+    url: "/cases/completion-case/transcript-data/overrides",
+    payload: { degreeLevel: level, completionDate },
+  });
+
+  assert.equal((await save("2021-02-29")).statusCode, 400);
+  const corrected = await save("2021-03-24");
+  assert.equal(corrected.statusCode, 200, corrected.body);
+  assert.equal(corrected.json().qualifications[0].overrides.completionDate, "2021-03-24");
+  assert.deepEqual(corrected.json().workExperienceEligibility, { from: "2021-04", months: 0 });
+
+  const cleared = await save(null);
+  assert.equal(cleared.statusCode, 200, cleared.body);
+  assert.equal(cleared.json().qualifications[0].overrides.completionDate, null);
+  assert.deepEqual(cleared.json().workExperienceEligibility, { from: "2021-01", months: 24 });
+});
 
 const ENG = [
   "Engineering Mathematics I",
@@ -195,6 +250,7 @@ describe("Phase 2: transcript summary", () => {
       creditTotal: 120,
       finalProject: "Capstone design",
       engineeringShare: 0.8,
+      completionDate: null,
     });
     const [s] = buildQualificationSummaries([bachelor()], withSemesters(8), sources);
     assert.equal(s!.effective.creditTotal, 120);
@@ -289,6 +345,26 @@ describe("Assessor values reach Gate 1", () => {
     assert.equal(g.qualifications[0]!.countedYears, 3);
     assert.equal(g.qualifications[0]!.durationYears, 3);
     assert.ok(gateOverridesOf(infos));
+  });
+
+  it("uses the saved completion date for eligibility and restores the detected date when cleared", () => {
+    const qualifications = [{ ...quals[0]!, completionYear: 2020 }];
+    const transcripts = [{ id: "transcript", degreeLevel: "bachelor", text: "Completion date: June 2020", createdAt: new Date() }];
+    const now = new Date(2026, 10, 1);
+    const role = { title: "Mechanical Engineer", start: "Jul 2020", end: "Dec 2022" };
+    const sources = [fs(TRANSCRIPT_FIELDS.completionDate, "2021-03-24")];
+    const corrected = qualificationInfosFor(qualifications, transcripts, sources);
+    const [summary] = buildQualificationSummaries(corrected, [], sources);
+    assert.equal(summary?.transcript.completionPeriod, "2020-06");
+    assert.equal(summary?.overrides.completionDate, "2021-03-24");
+    assert.equal(completionYearOf(corrected).year, 2021);
+    assert.ok(gateOverridesOf(corrected));
+    assert.equal(postQualificationSpan(role, experienceEligibleFrom(corrected, [], now), now), null);
+
+    const cleared = qualificationInfosFor(qualifications, transcripts, [fs(TRANSCRIPT_FIELDS.completionDate, null)]);
+    assert.equal(gateOverridesOf(cleared), null);
+    assert.equal(completionYearOf(cleared).year, 2020);
+    assert.deepEqual(postQualificationSpan(role, experienceEligibleFrom(cleared, [], now), now), [2020 * 12 + 6, 2023 * 12]);
   });
 
   it("no overrides and a field already in the title leave the gate key unchanged", () => {

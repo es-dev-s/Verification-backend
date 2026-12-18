@@ -180,7 +180,7 @@ describe("applyWorkflowRouting", () => {
     assert.equal(r.workflowRouting?.topScores?.[0]?.confidenceScore, 40);
   });
 
-  it("lets a user-selected occupation below 50% go to risk with a flag", () => {
+  it("sends a user-selected occupation below 50% to manual review even when another occupation meets the floor", () => {
     const r = applyWorkflowRouting(
       stubResult({
         confidenceScore: 42,
@@ -190,15 +190,20 @@ describe("applyWorkflowRouting", () => {
           occupationId: "mechanical-engineer",
           source: "user",
         },
-        candidates: [{ ...stubResult({}).candidates![0]!, confidenceScore: 42, recommended: false }],
+        candidates: [
+          { ...stubResult({}).candidates![0]!, confidenceScore: 42, recommended: false },
+          { ...stubResult({}).candidates![0]!, anzscoCode: "233513", title: "Production or Plant Engineer", confidenceScore: 70 },
+        ],
       }),
       { userSelected: true },
     );
     assert.equal(r.recommended, false);
     assert.equal(r.workflowRouting?.code, "below_min_confidence");
-    assert.equal(r.workflowRouting?.allowRisk, true);
-    assert.equal(riskGateBlockReason(r), null);
+    assert.equal(r.workflowRouting?.allowRisk, false);
+    assert.match(riskGateBlockReason(r) ?? "", /42%.*manual review/);
+    assert.ok(riskGateBlockReason({ ...r, workflowRouting: { ...r.workflowRouting!, allowRisk: true } }));
   });
+
 
   it("blocks Structural without a matching Master's", () => {
     const r = applyWorkflowRouting(

@@ -57,7 +57,7 @@ import {
   parseResultCard,
   subjectsFromMarksTables,
 } from "./resultCard.js";
-import { awardLevelOf, rowsFor } from "./gate1.js";
+import { awardLevelOf, evaluateGate1, rowsFor } from "./gate1.js";
 import { businessKeyword } from "./businessDegree.js";
 import { resolveStudyField, studyFieldPlainText } from "./fieldOfStudyList.js";
 import { titleNamesEngineering } from "./route.js";
@@ -69,6 +69,14 @@ import {
 } from "./lateralEntry.js";
 import type { QualificationInfo } from "./qualificationCheck.js";
 import { parseCompletionYear } from "./qualificationYear.js";
+import { unionMonths } from "./specialisation.js";
+import {
+  experienceEligibleFrom,
+  formatMonthIndex,
+  inferredCompletionPeriod,
+  postQualificationSpan,
+  type CompletionDocument,
+} from "./workExperience.js";
 import {
   applyTextPeriods,
   countDuration,
@@ -96,6 +104,7 @@ export const TRANSCRIPT_FIELDS = {
   creditTotal: "transcript.creditTotal",
   finalProject: "transcript.finalProject",
   engineeringShare: "transcript.engineeringShare",
+  completionDate: "transcript.completionDate",
 } as const;
 /** Case-wide row: extractedValue = subject hash of the saved subjects. */
 export const TRANSCRIPT_EXTRACTION_FIELD = "transcript.extraction";
@@ -108,6 +117,7 @@ export type TranscriptOverrides = {
   finalProject: string | null;
   /** 0–1. */
   engineeringShare: number | null;
+  completionDate: string | null;
 };
 
 type FieldSourceLike = {
@@ -428,6 +438,7 @@ export function overridesFor(
     creditTotal: num(get("creditTotal")),
     finalProject: project ? project : null,
     engineeringShare: num(get("engineeringShare")),
+    completionDate: get("completionDate"),
   };
 }
 
@@ -469,6 +480,7 @@ export function qualificationInfosFor(
       country: q.country ?? null,
       institution: q.institution ?? null,
       completionYear: q.completionYear ?? parseCompletionYear(...texts),
+      ...(overrides.completionDate ? { completionDateOverride: overrides.completionDate } : {}),
       texts,
       ...(fieldOfStudy ? { fieldOfStudy } : {}),
       ...(fieldOfStudyId ? { fieldOfStudyId } : {}),
@@ -508,6 +520,7 @@ export function gateOverridesOf(infos: readonly QualificationInfo[]) {
       engineeringShareOverride: q.engineeringShareOverride ?? null,
       // A credit total only changes the gate through the credits → years conversion.
       ...(q.creditTotalOverride != null ? { creditTotalOverride: q.creditTotalOverride } : {}),
+      ...(q.completionDateOverride ? { completionDateOverride: q.completionDateOverride } : {}),
     }))
     .filter(
       (p) =>
@@ -516,7 +529,7 @@ export function gateOverridesOf(infos: readonly QualificationInfo[]) {
         p.awardOverride != null ||
         p.countedYearsOverride != null ||
         p.engineeringShareOverride != null ||
-        p.creditTotalOverride != null,
+        p.creditTotalOverride != null || p.completionDateOverride != null,
     );
   return parts.length ? parts : null;
 }
@@ -832,6 +845,7 @@ export function listedSubjectCount(rows: readonly unknown[]): number {
 export type QualificationTranscriptSummary = {
   degreeLevel: string;
   title: string | null;
+  notUsedForAssessment?: boolean;
   fieldOfStudy: string | null;
   /** Shared list id when confirmed / migrated; null when unset. */
   fieldOfStudyId?: string | null;
@@ -847,6 +861,7 @@ export type QualificationTranscriptSummary = {
   subjectCount: number;
   transcript: {
     countedYears: number | null;
+    completionPeriod: string | null;
     /** Count of semesters / trimesters / quarters (null for year-based or no count). */
     terms: number | null;
     unit: TermUnit | null;
@@ -898,6 +913,7 @@ export type TranscriptDataSummary = {
   /** Saved subjects came from the current transcripts. */
   subjectsCurrent: boolean;
   source: ExtractionReport["source"] | null;
+  workExperienceEligibility: { from: string | null; months: number };
   /** Every qualification has a duration (else Gate 1 sends the case to manual review). */
   durationOk: boolean;
   message: string | null;
@@ -994,6 +1010,7 @@ export function buildQualificationSummaries(
   infos: readonly QualificationInfo[],
   rows: readonly ExtractedSubjectRow[],
   fieldSources: readonly FieldSourceLike[],
+  documents: readonly CompletionDocument[] = [],
 ): QualificationTranscriptSummary[] {
   const single = infos.length === 1;
   return infos.map((q) => {
@@ -1057,6 +1074,7 @@ export function buildQualificationSummaries(
       subjectCount: listedSubjectCount(levelRows),
       transcript: {
         countedYears: countedAuto,
+        completionPeriod: inferredCompletionPeriod(q, documents, single),
         // Highest term number printed (8 for Semester 1–8), not years × terms-per-year.
         terms:
           countedAuto != null && count.source === "terms" && count.span && count.span.unit !== "year"
@@ -1114,6 +1132,7 @@ function loadCase(caseId: string) {
       qualifications: { orderBy: [{ degreeLevel: "asc" }, { id: "asc" }] },
       assessment: true,
       extractedSubjects: { orderBy: [{ sortOrder: "asc" }, { id: "asc" }] },
+      experienceRows: { select: { title: true, start: true, end: true } },
       fieldSources: true,
     },
   });
@@ -1136,7 +1155,9 @@ export async function getTranscriptData(
   let row = await loadCase(caseId);
   if (!row) return null;
   await syncResultCardQualifications(caseId, row.documents, row.qualifications);
-  const transcripts = usableTranscripts(row.documents, priorStudyDocumentIds(row.fieldSources));
+  const priorStudy = priorStudyDocumentIds(row.fieldSources);
+  const transcripts = usableTranscripts(row.documents, priorStudy);
+  const completionDocuments = row.documents.filter((d) => !priorStudy.has(d.id));
   const subjectHash = subjectHashOf(transcripts);
   const savedHash = await readSavedSubjectHash(caseId);
   const docLevel = documentLevelResolver(row.qualifications.map(asQualificationRow));
@@ -1205,9 +1226,12 @@ export async function getTranscriptData(
   );
   // Built over every qualification (as the gate is), shown for the selected levels.
   const selected = new Set<string>(row.selectedDegreeLevels.map(String));
-  const qualifications = buildQualificationSummaries(infos, rows, row.fieldSources).filter(
-    (q) => !selected.size || selected.has(q.degreeLevel),
-  );
+  const bachelorMaster = infos.some((q) => q.rawLevel === "bachelor") && infos.some((q) => q.rawLevel === "master");
+  const mastersSetAside = bachelorMaster && evaluateGate1({ qualifications: infos, rows }).qualifications
+    .some((q) => q.award === "master" && q.notUsedForAssessment);
+  const qualifications = buildQualificationSummaries(infos, rows, row.fieldSources, completionDocuments)
+    .filter((q) => !selected.size || selected.has(q.degreeLevel))
+    .map((q) => q.degreeLevel === "master" && mastersSetAside ? { ...q, notUsedForAssessment: true } : q);
   const lateralEntry =
     !selected.size || selected.has("bachelor")
       ? lateralEntryForCase({ infos, rows, fieldSources: row.fieldSources, documents: row.documents })
@@ -1244,11 +1268,21 @@ export async function getTranscriptData(
       levelDurations,
     );
   }
+  const now = new Date();
+  const experienceFrom = experienceEligibleFrom(infos, completionDocuments, now);
+  const eligibleSpans = row.experienceRows.flatMap((role) => {
+    const span = postQualificationSpan(role, experienceFrom, now);
+    return span ? [span] : [];
+  });
   return {
     transcriptCount: transcripts.length,
     subjectCount: listedSubjectCount(rows),
     subjectsCurrent,
     source,
+    workExperienceEligibility: {
+      from: experienceFrom == null ? null : formatMonthIndex(experienceFrom),
+      months: unionMonths(eligibleSpans),
+    },
     durationOk: qualifications.every((q) => q.durationCheck.ok),
     message,
     // Only readMeta.pagesFailed (pages still unread after the retry) drives the warning.
@@ -1265,6 +1299,7 @@ function asQualificationRow(q: CaseForTranscript["qualifications"][number]): Qua
     degreeTitle: q.degreeTitle ?? null,
     country: q.country ?? null,
     institution: q.institution ?? null,
+    completionYear: q.completionYear ?? null,
   };
 }
 
@@ -1296,6 +1331,7 @@ export async function saveTranscriptOverrides(
     creditTotal: summary?.transcript.creditTotal != null ? String(summary.transcript.creditTotal) : null,
     finalProject: summary?.transcript.finalProject?.title ?? null,
     engineeringShare: summary?.transcript.engineeringShare != null ? String(summary.transcript.engineeringShare) : null,
+    completionDate: summary?.transcript.completionPeriod ?? null,
   };
   for (const key of Object.keys(patch) as TranscriptOverrideKey[]) {
     if (!(key in TRANSCRIPT_FIELDS)) continue;

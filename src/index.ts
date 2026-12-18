@@ -16,8 +16,9 @@ import { clientRoutes } from "./routes/clients.js";
 import { documentRoutes } from "./routes/documents.js";
 import { jobRoutes } from "./routes/jobs.js";
 import { prisma } from "./lib/prisma.js";
-import { closeQueues } from "./lib/queues.js";
+import { closeQueues, getOcrQueue } from "./lib/queues.js";
 import { closeRedis } from "./lib/redis.js";
+import { startOcrWorker } from "./workers/ocrWorker.js";
 
 async function main() {
   if (!config.databaseUrl) {
@@ -82,8 +83,23 @@ async function main() {
   await app.listen({ port: config.port, host: "0.0.0.0" });
   app.log.info(`API listening on :${config.port}`);
 
+  // Local development may already have a separate worker on the shared queue.
+  // Production keeps its dedicated worker process.
+  let localOcr: ReturnType<typeof startOcrWorker> | undefined;
+  if (process.env.npm_lifecycle_event === "dev" && process.env.NODE_ENV !== "production") {
+    try {
+      if (await getOcrQueue().getWorkersCount() === 0) {
+        localOcr = startOcrWorker();
+        app.log.info(`Started local OCR worker (concurrency=${config.ocrConcurrency})`);
+      }
+    } catch (err) {
+      app.log.error({ err }, "Could not check the local OCR queue");
+    }
+  }
+
   const shutdown = async () => {
     await app.close();
+    await localOcr?.close();
     await closeQueues();
     await closeRedis();
     await prisma.$disconnect();
